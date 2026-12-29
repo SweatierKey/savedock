@@ -450,9 +450,11 @@ pub fn suggest_name_from_path(path: &Path) -> String {
 }
 
 /// If an extracted archive wraps everything inside a single top-level directory
-/// (e.g. `MySave/SARC0001` or `Archive/saves/SARC0001`), unwrap up to 2 levels
-/// when a directory contains only a single subdirectory and zero files.
-fn unwrap_single_root(dir: &Path) -> PathBuf {
+/// (e.g. `MySave/slot1.sav`), unwrap up to 2 levels when a directory contains
+/// only a single subdirectory and zero files — UNLESS that subdirectory matches
+/// an existing top-level directory inside `existing_saves_dir` (such as a Title ID
+/// or Steam user ID folder), in which case it is preserved intact.
+fn unwrap_single_root(dir: &Path, existing_saves_dir: &Path) -> PathBuf {
     let mut cur = dir.to_path_buf();
     for _ in 0..2 {
         let Ok(rd) = fs::read_dir(&cur) else { break };
@@ -470,6 +472,12 @@ fn unwrap_single_root(dir: &Path) -> PathBuf {
             }
         }
         if files == 0 && dirs.len() == 1 {
+            let only = &dirs[0];
+            if let Some(name) = only.file_name() {
+                if existing_saves_dir.join(name).is_dir() {
+                    break;
+                }
+            }
             cur = dirs.remove(0);
         } else {
             break;
@@ -558,7 +566,7 @@ pub fn create_profile_from_import(
         return Err(e);
     }
 
-    let content_root = unwrap_single_root(&staging);
+    let content_root = unwrap_single_root(&staging, &cfg.saves_dir);
     let stats = archive::scan_saves(&content_root)?;
     if stats.file_count == 0 {
         let _ = fs::remove_dir_all(&staging);
