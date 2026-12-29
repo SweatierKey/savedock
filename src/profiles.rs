@@ -145,17 +145,16 @@ pub fn merged_profiles(cfg: &AppConfig, cloud_profiles: &[ProfileEntry]) -> Vec<
             e.color = DEFAULT_PROFILE_COLORS[idx].to_string();
         }
         if let Some(existing) = out.iter_mut().find(|x| x.id == e.id) {
-            if !existing.builtin {
-                if !e.name.trim().is_empty() {
-                    existing.name = e.name;
-                }
-                if !e.description.trim().is_empty() {
-                    existing.description = e.description;
-                }
-                if !e.color.trim().is_empty() {
-                    existing.color = e.color;
-                }
+            if !e.name.trim().is_empty() {
+                existing.name = e.name;
             }
+            if !e.description.trim().is_empty() {
+                existing.description = e.description;
+            }
+            if !e.color.trim().is_empty() {
+                existing.color = e.color;
+            }
+            // Keep builtin = true if already marked builtin from savedock.json
         } else {
             out.push(e);
         }
@@ -645,6 +644,105 @@ pub fn create_empty_profile(
     save_local_registry(cfg, &reg)?;
     cfg.log_sync_line(&format!("PROFILE CREATED (empty): '{}' ({})", entry.name, entry.id));
     Ok(entry)
+}
+
+/// Updates a profile's display name and accent color (works for both custom and builtin profiles).
+pub fn update_profile_metadata(
+    cfg: &mut AppConfig,
+    cloud_profiles: &[ProfileEntry],
+    target_id: &str,
+    new_name: &str,
+    new_color: &str,
+) -> Result<Vec<ProfileEntry>, String> {
+    let id = sanitize_profile_id(target_id);
+    let clean_name: String = new_name.trim().chars().take(32).collect();
+    if clean_name.is_empty() {
+        return Err("Profile name cannot be empty.".to_string());
+    }
+    let clean_color = new_color.trim().to_string();
+
+    let all = merged_profiles(cfg, cloud_profiles);
+    let mut reg = load_local_registry(cfg);
+    if let Some(existing) = reg.iter_mut().find(|p| sanitize_profile_id(&p.id) == id) {
+        existing.name = clean_name.clone();
+        if !clean_color.is_empty() {
+            existing.color = clean_color.clone();
+        }
+    } else if let Some(base) = all.iter().find(|p| p.id == id) {
+        let mut updated = base.clone();
+        updated.name = clean_name.clone();
+        if !clean_color.is_empty() {
+            updated.color = clean_color.clone();
+        }
+        reg.push(updated);
+    } else {
+        return Err(format!("Profile '{id}' not found."));
+    }
+    save_local_registry(cfg, &reg)?;
+
+    if cfg.active_profile_id == id {
+        cfg.active_profile_name = clean_name.clone();
+        if !clean_color.is_empty() {
+            cfg.active_profile_color = clean_color;
+        }
+    }
+
+    // Build updated merged list with cloud list also updated so the new name immediately wins
+    let updated_cloud: Vec<ProfileEntry> = cloud_profiles
+        .iter()
+        .map(|p| {
+            if sanitize_profile_id(&p.id) == id {
+                let mut c = p.clone();
+                c.name = clean_name.clone();
+                if !new_color.trim().is_empty() {
+                    c.color = new_color.trim().to_string();
+                }
+                c
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    let merged = merged_profiles(cfg, &updated_cloud);
+    cfg.log_sync_line(&format!("PROFILE RENAMED: '{}' -> '{}'", id, clean_name));
+    Ok(merged)
+}
+
+/// Safely removes a non-active, non-builtin profile after creating a local backup in `saves-backup/`.
+pub fn delete_profile(
+    cfg: &AppConfig,
+    cloud_profiles: &[ProfileEntry],
+    target_id: &str,
+) -> Result<Vec<ProfileEntry>, String> {
+    let id = sanitize_profile_id(target_id);
+    if id == cfg.active_profile_id {
+        return Err("Cannot delete the currently active profile.".to_string());
+    }
+    if id == cfg.default_profile_id || cfg.configured_profiles.iter().any(|p| p.id == id) {
+        return Err("Built-in profiles defined in savedock.json cannot be deleted from the UI.".to_string());
+    }
+
+    let slot_dir = profile_slot_dir(cfg, &id);
+    let slot_saves = slot_dir.join("saves");
+    if slot_saves.is_dir() {
+        archive::create_local_backup(&slot_saves, &cfg.backup_dir, &format!("profile-delete-{id}"))?;
+    }
+    if slot_dir.exists() {
+        let _ = fs::remove_dir_all(&slot_dir);
+    }
+
+    let mut reg = load_local_registry(cfg);
+    reg.retain(|p| sanitize_profile_id(&p.id) != id);
+    save_local_registry(cfg, &reg)?;
+
+    let remaining_cloud: Vec<ProfileEntry> = cloud_profiles
+        .iter()
+        .filter(|p| sanitize_profile_id(&p.id) != id)
+        .cloned()
+        .collect();
+    let merged = merged_profiles(cfg, &remaining_cloud);
+    cfg.log_sync_line(&format!("PROFILE DELETED: '{}'", id));
+    Ok(merged)
 }
 
 /// Opens the native Windows IFileOpenDialog to pick either a save folder or a `.zip`/`.tar.gz` archive.

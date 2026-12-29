@@ -46,8 +46,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_UP, VK_X, VK_Y,
+    ReleaseCapture, VIRTUAL_KEY, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_R,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP, VK_X, VK_Y,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -220,6 +220,7 @@ enum BtnAction {
     OpenProfiles,
     BackFromProfiles,
     SelectProfile,
+    EditProfile,
     OpenCreateProfile,
     CloseApp,
     RestoreAndLaunch,
@@ -778,6 +779,15 @@ enum ConfirmModal {
         name: String,
         color_idx: usize,
     },
+    EditProfile {
+        target: ProfileEntry,
+        name: String,
+        color_idx: usize,
+        can_delete: bool,
+    },
+    DeleteProfile {
+        target: ProfileEntry,
+    },
 }
 
 struct UiApp {
@@ -806,6 +816,7 @@ struct UiApp {
     modal_rect: D2D_RECT_F,
     modal_option_rects: [D2D_RECT_F; 3],
     modal_color_rects: [D2D_RECT_F; 5],
+    modal_delete_rect: D2D_RECT_F,
     confirm_cancel_rect: D2D_RECT_F,
     confirm_yes_rect: D2D_RECT_F,
     buttons: Vec<DockButton>,
@@ -842,6 +853,7 @@ impl UiApp {
             modal_rect: zero,
             modal_option_rects: [zero; 3],
             modal_color_rects: [zero; 5],
+            modal_delete_rect: zero,
             confirm_cancel_rect: zero,
             confirm_yes_rect: zero,
             buttons: Vec::new(),
@@ -897,6 +909,23 @@ impl UiApp {
         }
     }
 
+    fn refresh_profiles_list_and_publish(&mut self, merged: Vec<ProfileEntry>) {
+        self.cloud_profiles = merged.clone();
+        if let Screen::Profiles { items, selected, .. } = &mut self.screen {
+            *items = profiles::summarize_profiles(&self.cfg, &self.cloud_profiles);
+            if *selected >= items.len() && !items.is_empty() {
+                *selected = items.len() - 1;
+            }
+        }
+        if !self.preview_mode {
+            let cfg = self.cfg.clone();
+            let vault = self.vault.clone();
+            std::thread::spawn(move || {
+                let _ = sync::publish_cloud_profiles(&vault, &cfg, &merged);
+            });
+        }
+    }
+
     fn execute_active_modal(&mut self) {
         let Some(modal) = self.active_modal.take() else { return };
         match modal {
@@ -942,6 +971,28 @@ impl UiApp {
                 };
                 let color = DEFAULT_PROFILE_COLORS[color_idx % DEFAULT_PROFILE_COLORS.len()].to_string();
                 self.start_create_or_import_worker(source, clean_name, color);
+            }
+            ConfirmModal::EditProfile { target, name, color_idx, .. } => {
+                let clean_name = if name.trim().is_empty() {
+                    target.name.clone()
+                } else {
+                    name.trim().to_string()
+                };
+                let color = DEFAULT_PROFILE_COLORS[color_idx % DEFAULT_PROFILE_COLORS.len()].to_string();
+                if let Ok(merged) = profiles::update_profile_metadata(
+                    &mut self.cfg,
+                    &self.cloud_profiles,
+                    &target.id,
+                    &clean_name,
+                    &color,
+                ) {
+                    self.refresh_profiles_list_and_publish(merged);
+                }
+            }
+            ConfirmModal::DeleteProfile { target } => {
+                if let Ok(merged) = profiles::delete_profile(&self.cfg, &self.cloud_profiles, &target.id) {
+                    self.refresh_profiles_list_and_publish(merged);
+                }
             }
         }
     }
@@ -1415,6 +1466,30 @@ impl UiApp {
             BtnAction::OpenCreateProfile => {
                 self.open_modal(ConfirmModal::CreateProfileMenu { focus: 0 });
             }
+            BtnAction::EditProfile => {
+                let modal = if let Screen::Profiles { items, selected, .. } = &self.screen {
+                    items.get(*selected).map(|item| {
+                        let color_idx = DEFAULT_PROFILE_COLORS
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&item.entry.color))
+                            .unwrap_or(0);
+                        let can_delete = !item.is_active
+                            && !item.entry.builtin
+                            && item.entry.id != self.cfg.default_profile_id;
+                        ConfirmModal::EditProfile {
+                            target: item.entry.clone(),
+                            name: item.entry.name.clone(),
+                            color_idx,
+                            can_delete,
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(m) = modal {
+                    self.open_modal(m);
+                }
+            }
             BtnAction::SelectProfile => {
                 let pending = if let Screen::Profiles { items, selected, return_to, .. } = &self.screen {
                     if let Some(item) = items.get(*selected) {
@@ -1592,7 +1667,8 @@ impl UiApp {
                     UiAction::Back => self.active_modal = None,
                     _ => {}
                 },
-                ConfirmModal::NameNewProfile { color_idx, .. } => match action {
+                ConfirmModal::NameNewProfile { color_idx, .. }
+                | ConfirmModal::EditProfile { color_idx, .. } => match action {
                     UiAction::Left => {
                         let n = DEFAULT_PROFILE_COLORS.len();
                         *color_idx = (*color_idx + n - 1) % n;
@@ -1644,7 +1720,8 @@ impl UiApp {
                         }
                     }
                     UiAction::Confirm => self.handle_button(BtnAction::SelectProfile, post_history),
-                    UiAction::AltPrimary | UiAction::Timeline => self.handle_button(BtnAction::OpenCreateProfile, post_history),
+                    UiAction::Timeline => self.handle_button(BtnAction::EditProfile, post_history),
+                    UiAction::AltPrimary => self.handle_button(BtnAction::OpenCreateProfile, post_history),
                     UiAction::Back => self.handle_button(BtnAction::BackFromProfiles, post_history),
                     _ => {}
                 }
@@ -1864,6 +1941,17 @@ impl UiApp {
                     style: BtnStyle::Secondary,
                     rect: rect(0.0, 0.0, 0.0, 0.0),
                 });
+                if !items.is_empty() {
+                    btns.push(DockButton {
+                        action: BtnAction::EditProfile,
+                        gamepad_key: "Y",
+                        gamepad_col: COL_XBOX_Y,
+                        kb_key: "R",
+                        label: self.i18n.btn_edit_profile.clone(),
+                        style: BtnStyle::Secondary,
+                        rect: rect(0.0, 0.0, 0.0, 0.0),
+                    });
+                }
                 if let Some(sel) = items.get(*selected) {
                     btns.push(DockButton {
                         action: BtnAction::SelectProfile,
@@ -3074,18 +3162,23 @@ impl UiApp {
             ConfirmModal::Restore { .. } => (536.0, 286.0),
             ConfirmModal::SwitchProfile { .. } => (536.0, 250.0),
             ConfirmModal::CreateProfileMenu { .. } => (528.0, 344.0),
-            ConfirmModal::NameNewProfile { .. } => (528.0, 294.0),
+            ConfirmModal::NameNewProfile { .. } | ConfirmModal::EditProfile { .. } => (528.0, 294.0),
+            ConfirmModal::DeleteProfile { .. } => (504.0, 224.0),
         };
         let mx = (WIN_W - mw) * 0.5;
         let my = (WIN_H - mh) * 0.5 + (1.0 - e) * 16.0;
         let modal = rect(mx, my, mw, mh);
         self.modal_rect = modal;
+        self.modal_delete_rect = rect(0.0, 0.0, 0.0, 0.0);
 
         let accent_top = match modal_kind {
             ConfirmModal::Exit => self.pal.accent_primary,
             ConfirmModal::Restore { .. } => self.pal.accent_warning,
             ConfirmModal::SwitchProfile { .. } => self.pal.accent_success,
-            ConfirmModal::CreateProfileMenu { .. } | ConfirmModal::NameNewProfile { .. } => COL_XBOX_X,
+            ConfirmModal::CreateProfileMenu { .. }
+            | ConfirmModal::NameNewProfile { .. }
+            | ConfirmModal::EditProfile { .. } => COL_XBOX_X,
+            ConfirmModal::DeleteProfile { .. } => self.pal.accent_danger,
         };
         let halo = gfx.radial_grad(mx + mw * 0.5, my + mh * 0.5, mw * 0.65, mh * 0.85, &[
             (0.0, with_alpha(accent_top, 0.20 * e)),
@@ -3224,6 +3317,55 @@ impl UiApp {
                     }
                 }
                 self.i18n.modal_name_yes.clone()
+            }
+            ConfirmModal::EditProfile { name, color_idx, can_delete, .. } => {
+                let col = parse_hex_color(DEFAULT_PROFILE_COLORS[*color_idx % DEFAULT_PROFILE_COLORS.len()], 1.0, self.pal.accent_success);
+                gfx.draw_shield(mx + 44.0, my + 47.0, 1.15, with_alpha(col, e));
+                gfx.draw_text(&self.i18n.modal_edit_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+                gfx.draw_text(&self.i18n.modal_name_hint, &gfx.fmt_small, rect(mx + 30.0, my + 74.0, mw - 60.0, 22.0), with_alpha(COL_TEXT_SUB, e));
+
+                let input_r = rect(mx + 30.0, my + 104.0, mw - 60.0, 46.0);
+                gfx.fill_rr(input_r, 10.0, with_alpha(self.pal.bg, 0.92 * e));
+                gfx.stroke_rr(input_r, 10.0, with_alpha(col, 0.78 * e), 1.4);
+                let caret = if ((self.time * 2.2) as i32) % 2 == 0 { "│" } else { "" };
+                let shown = format!("{name}{caret}");
+                gfx.draw_text(&shown, &gfx.fmt_btn, rect(input_r.left + 16.0, input_r.top, input_r.right - input_r.left - 32.0, 46.0), with_alpha(COL_TEXT, e));
+
+                // 5 color swatches
+                let cy = my + 178.0;
+                for (i, hex) in DEFAULT_PROFILE_COLORS.iter().enumerate() {
+                    let cx = mx + 52.0 + (i as f32) * 44.0;
+                    let sw_col = parse_hex_color(hex, 1.0, self.pal.accent_success);
+                    let sw_r = rect(cx - 15.0, cy - 15.0, 30.0, 30.0);
+                    self.modal_color_rects[i] = sw_r;
+                    let sb = gfx.brush(with_alpha(sw_col, e));
+                    unsafe {
+                        gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: cx, Y: cy }, radiusX: 11.0, radiusY: 11.0 }, &sb);
+                    }
+                    if *color_idx == i {
+                        gfx.draw_arc(cx, cy, 15.0, 0.0, PI * 1.999, with_alpha(COL_TEXT, e), 1.8);
+                    }
+                }
+
+                // Subtle danger pill for deleting non-active custom profiles
+                if *can_delete {
+                    let dw = (self.i18n.btn_delete_profile.chars().count() as f32 * 7.6 + 28.0).clamp(132.0, 196.0);
+                    let dr = rect(mx + mw - 30.0 - dw, cy - 15.0, dw, 30.0);
+                    self.modal_delete_rect = dr;
+                    let hov = hit(dr, self.mouse_x, self.mouse_y);
+                    gfx.fill_rr(dr, 9.0, with_alpha(self.pal.accent_danger, if hov { 0.28 * e } else { 0.14 * e }));
+                    gfx.stroke_rr(dr, 9.0, with_alpha(self.pal.accent_danger, if hov { 0.85 * e } else { 0.48 * e }), 1.1);
+                    gfx.draw_text_center(&self.i18n.btn_delete_profile, &gfx.fmt_small, dr, with_alpha(self.pal.accent_danger, e));
+                }
+
+                self.i18n.modal_edit_yes.clone()
+            }
+            ConfirmModal::DeleteProfile { target } => {
+                gfx.draw_warning_icon(mx + 44.0, my + 48.0, 1.15, with_alpha(self.pal.accent_danger, e));
+                let title = Strings::fmt(&self.i18n.modal_delete_title, &[("name", &target.name)]);
+                gfx.draw_text(&title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+                gfx.draw_text(&self.i18n.modal_delete_note, &gfx.fmt_subtitle, rect(mx + 30.0, my + 82.0, mw - 60.0, 56.0), with_alpha(COL_TEXT_SUB, e));
+                self.i18n.modal_delete_yes.clone()
             }
         };
 
@@ -3412,7 +3554,7 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
             match ev {
                 WinEvent::Close => app.request_exit(),
                 WinEvent::Char(ch) => {
-                    if let Some(ConfirmModal::NameNewProfile { name, .. }) = &mut app.active_modal {
+                    if let Some(ConfirmModal::NameNewProfile { name, .. } | ConfirmModal::EditProfile { name, .. }) = &mut app.active_modal {
                         if ch == '\u{8}' {
                             name.pop();
                         } else if !ch.is_control() && name.chars().count() < 28 {
@@ -3422,7 +3564,16 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                 }
                 WinEvent::KeyDown(vk) => {
                     app.input_mode = InputMode::KeyboardMouse;
-                    let typing_name = matches!(app.active_modal, Some(ConfirmModal::NameNewProfile { .. }));
+                    let typing_name = matches!(
+                        app.active_modal,
+                        Some(ConfirmModal::NameNewProfile { .. } | ConfirmModal::EditProfile { .. })
+                    );
+                    if typing_name && VIRTUAL_KEY(vk as u16) == VK_DELETE {
+                        if let Some(ConfirmModal::EditProfile { target, can_delete: true, .. }) = app.active_modal.clone() {
+                            app.open_modal(ConfirmModal::DeleteProfile { target });
+                        }
+                        continue;
+                    }
                     let act = if typing_name {
                         match VIRTUAL_KEY(vk as u16) {
                             VK_RETURN => Some(UiAction::Confirm),
@@ -3461,8 +3612,9 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                             || hit(app.confirm_yes_rect, x, y)
                             || (matches!(modal, ConfirmModal::CreateProfileMenu { .. })
                                 && app.modal_option_rects.iter().any(|r| hit(*r, x, y)))
-                            || (matches!(modal, ConfirmModal::NameNewProfile { .. })
-                                && app.modal_color_rects.iter().any(|r| hit(*r, x, y)))
+                            || (matches!(modal, ConfirmModal::NameNewProfile { .. } | ConfirmModal::EditProfile { .. })
+                                && (app.modal_color_rects.iter().any(|r| hit(*r, x, y))
+                                    || hit(app.modal_delete_rect, x, y)))
                     } else {
                         hit(rect(WIN_W - 48.0, 18.0, 30.0, 30.0), x, y)
                             || app.buttons.iter().any(|b| hit(b.rect, x, y))
@@ -3488,9 +3640,15 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                                 continue;
                             }
                         }
-                        if let Some(ConfirmModal::NameNewProfile { color_idx, .. }) = &mut app.active_modal {
+                        if let Some(ConfirmModal::NameNewProfile { color_idx, .. } | ConfirmModal::EditProfile { color_idx, .. }) = &mut app.active_modal {
                             if let Some(idx) = app.modal_color_rects.iter().position(|r| hit(*r, x, y)) {
                                 *color_idx = idx;
+                                continue;
+                            }
+                        }
+                        if let Some(ConfirmModal::EditProfile { target, can_delete: true, .. }) = app.active_modal.clone() {
+                            if hit(app.modal_delete_rect, x, y) {
+                                app.open_modal(ConfirmModal::DeleteProfile { target });
                                 continue;
                             }
                         }
