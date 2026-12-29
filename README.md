@@ -17,6 +17,11 @@ It acts like a personal, controller-first **Steam Cloud**: syncing saves before 
   - Every session creates an immutable `.tar.gz` snapshot (`<timestamp>_<device>_<hash>.tar.gz`) up to `max_snapshots` (default `30`).
   - Every restore creates a local safety backup in `saves-backup/` and performs an atomic staging directory swap.
   - Side-by-side **Conflict Resolution** screen when local and cloud saves diverge.
+- **Separate Save Profiles & 1-Click Save Import**:
+  - Maintain multiple isolated playthroughs or downloaded saves (e.g. *Main Story*, *Endgame 100%*, *Modded Sandbox*) — each with its own local slot, its own Google Drive namespace, and its own 30-snapshot rollback history.
+  - Atomic profile switching creates a local backup in `saves-backup/` and safely parks outgoing saves in `profiles/<id>/saves/` before activating the target profile.
+  - Built-in Windows file/folder picker to import downloaded `.zip` / `.tar.gz` archives or folders (with smart root-folder unwrapping) or spin up a fresh empty playthrough directly from the launcher UI.
+  - Shared `profiles-index.json` syncs newly created profiles across all your linked PCs automatically.
 - **100% Configurable, Themeable & Localized**:
   - External `savedock.json` defines target executable, arguments, `.env` file, save directory, device label (defaults automatically to your Windows hostname `COMPUTERNAME`), and color palette.
   - Drop optional `hero.png`, `logo.png`, and `icon.ico` into `theme/` at runtime — or leave `theme/` empty to enjoy SaveDock's built-in procedural aurora backdrop and free geometric icon.
@@ -48,7 +53,7 @@ Any other command-line arguments are forwarded to the target executable when `la
 | --- | --- | --- | --- |
 | Confirm / Launch | `A` / `Start` | `Enter` / `Space` | Click button / Double-click card |
 | History / Rollback | `Y` | `R` / `Y` | Click History |
-| Secondary action | `X` | `X` | Click button |
+| Save Profiles / Secondary | `X` | `X` | Click Profiles / button |
 | Back / Exit (with confirm) | `B` | `Esc` | Click Back/Exit or `×` |
 | Navigate / Scroll | `D-Pad` / `Left Stick` / `LB` `RB` | Arrow keys / `PgUp` `PgDn` | Scroll wheel / Click |
 

@@ -4,6 +4,7 @@ mod archive;
 mod config;
 mod i18n;
 mod input;
+mod profiles;
 mod sync;
 mod ui;
 mod vault;
@@ -69,9 +70,16 @@ fn main() {
     if self_test {
         let mut report = String::new();
         let i18n_check = Strings::load(&cfg.language, &cfg.locales_dir);
+        let prof_count = profiles::merged_profiles(&cfg, &[]).len();
         report.push_str(&format!(
-            "APP_ID={}\nDEVICE={}\nREMOTE_PREFIX={}\nI18N_OK: active={}\n",
-            cfg.app_id, cfg.device_name, cfg.remote_prefix, i18n_check.badge_active
+            "APP_ID={}\nDEVICE={}\nREMOTE_PREFIX={}\nPROFILE={} ({})\nPROFILES_COUNT={}\nI18N_OK: active={}\n",
+            cfg.app_id,
+            cfg.device_name,
+            cfg.remote_prefix,
+            cfg.active_profile_id,
+            cfg.active_profile_name,
+            prof_count,
+            i18n_check.badge_active
         ));
         match vault.self_test_dpapi() {
             Ok(()) => report.push_str("DPAPI_OK\n"),
@@ -131,6 +139,7 @@ fn main() {
     }
 
     let LauncherResult::LaunchTarget {
+        active_cfg,
         prelaunch_blake3,
         history,
         cloud_active,
@@ -140,21 +149,21 @@ fn main() {
     };
 
     // Direct2D window & GPU resources are completely released before target launches (0 MB VRAM).
-    let mut child = match cfg.spawn_target() {
+    let mut child = match active_cfg.spawn_target() {
         Ok(c) => c,
         Err(e) => {
-            show_fatal(&cfg.title, &e);
+            show_fatal(&active_cfg.title, &e);
             std::process::exit(4);
         }
     };
 
     let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
 
-    // Post-session cloud upload: only opens the upload card if saves actually changed!
+    // Post-session cloud upload: uses `active_cfg` so saves always upload to the active profile!
     if cloud_active {
-        if let Ok(post_stats) = archive::scan_saves(&cfg.saves_dir) {
+        if let Ok(post_stats) = archive::scan_saves(&active_cfg.saves_dir) {
             if post_stats.file_count > 0 && post_stats.blake3 != prelaunch_blake3 {
-                let _ = ui::run_postgame_upload_ui(cfg, strings, vault, history);
+                let _ = ui::run_postgame_upload_ui(active_cfg, strings, vault, history);
             }
         }
     }

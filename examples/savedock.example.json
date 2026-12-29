@@ -48,5 +48,24 @@
   "i18n": {
     "language": "auto",
     "locales_dir": "./locales"
+  },
+  "profiles": {
+    "enabled": true,
+    "dir": "./profiles",
+    "active_file": "./active-profile.json",
+    "list": [
+      {
+        "id": "main",
+        "name": "Main Story",
+        "description": "Primary playthrough",
+        "color": "#5EEAD4"
+      },
+      {
+        "id": "sandbox",
+        "name": "Sandbox / Endgame",
+        "description": "Separate free-roam profile",
+        "color": "#FF8A5B"
+      }
+    ]
   }
 }

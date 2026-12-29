@@ -7,6 +7,8 @@ use std::process::{Child, Command, Stdio};
 use serde::Deserialize;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
+use crate::profiles::{self, ProfileEntry};
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -16,6 +18,37 @@ struct RawConfig {
     launch: RawLaunch,
     theme: RawTheme,
     i18n: RawI18n,
+    profiles: RawProfiles,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct RawProfiles {
+    enabled: bool,
+    dir: String,
+    active_file: String,
+    list: Vec<RawProfileItem>,
+}
+
+impl Default for RawProfiles {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: "./profiles".to_string(),
+            active_file: "./active-profile.json".to_string(),
+            list: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct RawProfileItem {
+    id: String,
+    name: String,
+    description: String,
+    color: String,
+    remote_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,7 +235,16 @@ pub struct AppConfig {
     pub rclone_exe: PathBuf,
     pub vault_dir: PathBuf,
     pub dpapi_entropy: String,
+    pub base_remote_prefix: String,
     pub remote_prefix: String,
+    pub profiles_enabled: bool,
+    pub profiles_dir: PathBuf,
+    pub active_profile_file: PathBuf,
+    pub default_profile_id: String,
+    pub configured_profiles: Vec<ProfileEntry>,
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_color: String,
     pub device_name: String,
     pub cloud_sync_enabled: bool,
     pub max_cloud_snapshots: usize,
@@ -453,8 +495,42 @@ impl AppConfig {
         let badge = expand_vars(&raw.app.badge, &root, &env_vars).to_ascii_uppercase();
         let subtitle = expand_vars(&raw.app.subtitle, &root, &env_vars);
         let locales_dir = resolve_path(&root, &raw.i18n.locales_dir, &env_vars);
+        let profiles_dir = resolve_path(&root, &raw.profiles.dir, &env_vars);
+        let active_profile_file = resolve_path(&root, &raw.profiles.active_file, &env_vars);
 
-        Ok(Self {
+        let mut configured_profiles: Vec<ProfileEntry> = Vec::new();
+        for (i, item) in raw.profiles.list.iter().enumerate() {
+            let id = profiles::sanitize_profile_id(if item.id.trim().is_empty() {
+                &item.name
+            } else {
+                &item.id
+            });
+            let name = if item.name.trim().is_empty() {
+                id.clone()
+            } else {
+                item.name.trim().to_string()
+            };
+            let color = if item.color.trim().is_empty() {
+                profiles::DEFAULT_PROFILE_COLORS[i % profiles::DEFAULT_PROFILE_COLORS.len()].to_string()
+            } else {
+                item.color.trim().to_string()
+            };
+            configured_profiles.push(ProfileEntry {
+                id,
+                name,
+                description: item.description.trim().to_string(),
+                color,
+                remote_prefix: item.remote_prefix.clone(),
+                created_utc: 0,
+                builtin: true,
+            });
+        }
+        let default_profile_id = configured_profiles
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "main".to_string());
+
+        let mut cfg = Self {
             root,
             app_id,
             title: raw.app.title,
@@ -467,7 +543,16 @@ impl AppConfig {
             rclone_exe,
             vault_dir,
             dpapi_entropy: raw.app.dpapi_entropy,
+            base_remote_prefix: remote_prefix.clone(),
             remote_prefix,
+            profiles_enabled: raw.profiles.enabled,
+            profiles_dir,
+            active_profile_file,
+            default_profile_id: default_profile_id.clone(),
+            configured_profiles,
+            active_profile_id: default_profile_id,
+            active_profile_name: "Main".to_string(),
+            active_profile_color: profiles::DEFAULT_PROFILE_COLORS[0].to_string(),
             device_name,
             cloud_sync_enabled,
             max_cloud_snapshots,
@@ -490,7 +575,9 @@ impl AppConfig {
             },
             language: raw.i18n.language,
             locales_dir,
-        })
+        };
+        profiles::init_active_profile(&mut cfg);
+        Ok(cfg)
     }
 
     pub fn validate_target(&self) -> Result<(), String> {

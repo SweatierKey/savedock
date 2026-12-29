@@ -6,8 +6,10 @@ rclone.conf
 client_secret*.json
 savedock.json
 savedock-state.json
+active-profile.json
 saves/
 saves-backup/
+profiles/
 logs/
 /theme/
 *.tar.gz

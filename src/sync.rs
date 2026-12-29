@@ -11,6 +11,7 @@ use windows::Win32::System::Time::FileTimeToSystemTime;
 use crate::archive::{self, SaveStats};
 use crate::config::{self, AppConfig};
 use crate::i18n::Strings;
+use crate::profiles::{ProfileEntry, ProfileRegistry};
 use crate::vault::{REMOTE_NAME, Vault, sanitize_err};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,57 @@ fn remote_join(cfg: &AppConfig, rel: &str) -> String {
         format!("{REMOTE_NAME}:{rel}")
     } else {
         format!("{REMOTE_NAME}:{}/{rel}", cfg.remote_prefix)
+    }
+}
+
+fn remote_join_base(cfg: &AppConfig, rel: &str) -> String {
+    if cfg.base_remote_prefix.is_empty() {
+        format!("{REMOTE_NAME}:{rel}")
+    } else {
+        format!("{REMOTE_NAME}:{}/{rel}", cfg.base_remote_prefix)
+    }
+}
+
+/// Fetches the shared cloud profile index (`profiles-index.json`) so profiles created on one PC
+/// automatically appear on every other PC linked to the same Google Drive appDataFolder.
+pub fn fetch_cloud_profiles(vault: &Vault, cfg: &AppConfig) -> Vec<ProfileEntry> {
+    if !cfg.rclone_exe.is_file() || !vault.is_configured(&cfg.rclone_exe) {
+        return Vec::new();
+    }
+    let full = remote_join_base(cfg, "profiles-index.json");
+    let Ok(out) = vault.run_rclone(&cfg.rclone_exe, &["cat", &full], 20) else {
+        return Vec::new();
+    };
+    if !out.success || out.stdout.trim().is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<ProfileRegistry>(&out.stdout)
+        .map(|r| r.profiles)
+        .unwrap_or_default()
+}
+
+/// Publishes the merged profile list to `profiles-index.json` on Google Drive appDataFolder.
+pub fn publish_cloud_profiles(vault: &Vault, cfg: &AppConfig, entries: &[ProfileEntry]) -> Result<(), String> {
+    if !cfg.rclone_exe.is_file() || !vault.is_configured(&cfg.rclone_exe) {
+        return Ok(());
+    }
+    let tmp = temp_dir(cfg);
+    let idx_path = tmp.join("profiles-index.json");
+    let doc = ProfileRegistry {
+        schema: 1,
+        profiles: entries.to_vec(),
+    };
+    let txt = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("Failed to serialize cloud profile index: {e}"))?;
+    fs::write(&idx_path, txt).map_err(|e| format!("Failed to write cloud profile index: {e}"))?;
+    let full = remote_join_base(cfg, "profiles-index.json");
+    let local_str = idx_path.to_string_lossy().to_string();
+    let res = vault.run_rclone(&cfg.rclone_exe, &["copyto", &local_str, &full], 25);
+    let _ = fs::remove_file(&idx_path);
+    match res {
+        Ok(out) if out.success => Ok(()),
+        Ok(out) => Err(sanitize_err(&out.stderr, &out.stdout)),
+        Err(e) => Err(e),
     }
 }
 

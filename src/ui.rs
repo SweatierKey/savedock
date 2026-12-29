@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::f32::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -54,17 +54,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
     LR_LOADFROMFILE, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MSG, PM_REMOVE, PeekMessageW,
     PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_SETICON,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
+    SetLayeredWindowAttributes, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
+    WM_SETICON, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use windows_numerics::Vector2 as D2D_POINT_2F;
 
 use crate::archive::SaveStats;
-use crate::config::{AppConfig, ThemeConfig, ThemePalette};
+use crate::config::{AppConfig, ThemeConfig, ThemePalette, parse_hex_color};
 use crate::i18n::Strings;
 use crate::input::{GamepadPoller, InputMode, UiAction};
+use crate::profiles::{self, DEFAULT_PROFILE_COLORS, ProfileEntry, ProfileSummary};
 use crate::sync::{self, SnapshotMeta, SyncOutcome, format_bytes, format_local_time};
 use crate::vault::Vault;
 
@@ -97,9 +98,10 @@ fn with_alpha(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     c
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum LauncherResult {
     LaunchTarget {
+        active_cfg: AppConfig,
         prelaunch_blake3: String,
         history: Vec<SnapshotMeta>,
         cloud_active: bool,
@@ -110,11 +112,24 @@ pub enum LauncherResult {
 #[derive(Debug, Clone)]
 pub enum WorkerMsg {
     Progress(f32, String),
+    CloudProfiles(Vec<ProfileEntry>),
     PrelaunchDone(SyncOutcome),
+    SwitchProfileDone(Result<(AppConfig, SyncOutcome, Vec<ProfileEntry>), String>),
     AuthDone(Result<(), String>),
     RestoreDone(Result<(SnapshotMeta, SaveStats, Vec<SnapshotMeta>, bool), (bool, String)>),
     ResolveLocalDone(Result<(SnapshotMeta, SaveStats, Vec<SnapshotMeta>), (bool, String)>),
     PostUploadDone(Result<SnapshotMeta, (bool, String)>),
+}
+
+#[derive(Debug, Clone)]
+enum ProfilesReturn {
+    Ready {
+        headline: String,
+        badge: String,
+        latest: SnapshotMeta,
+        history: Vec<SnapshotMeta>,
+        local_stats: SaveStats,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +172,13 @@ enum Screen {
         scroll_target: f32,
         return_to: TimelineReturn,
     },
+    Profiles {
+        items: Vec<ProfileSummary>,
+        selected: usize,
+        scroll_y: f32,
+        scroll_target: f32,
+        return_to: ProfilesReturn,
+    },
     Conflict {
         local_stats: SaveStats,
         cloud_latest: SnapshotMeta,
@@ -195,6 +217,10 @@ enum BtnStyle {
 enum BtnAction {
     LaunchNow,
     OpenTimeline,
+    OpenProfiles,
+    BackFromProfiles,
+    SelectProfile,
+    OpenCreateProfile,
     CloseApp,
     RestoreAndLaunch,
     RestoreOnly,
@@ -222,6 +248,7 @@ struct DockButton {
 #[derive(Debug, Clone)]
 enum WinEvent {
     KeyDown(u32),
+    Char(char),
     MouseMove(f32, f32),
     MouseDown(f32, f32),
     MouseDblClick(f32, f32),
@@ -238,6 +265,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         WM_KEYDOWN => {
             WIN_EVENTS.with(|q| q.borrow_mut().push(WinEvent::KeyDown(wparam.0 as u32)));
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                WIN_EVENTS.with(|q| q.borrow_mut().push(WinEvent::Char(ch)));
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -734,6 +767,17 @@ enum ConfirmModal {
         history: Vec<SnapshotMeta>,
         launch_after: bool,
     },
+    SwitchProfile {
+        target: ProfileEntry,
+    },
+    CreateProfileMenu {
+        focus: usize,
+    },
+    NameNewProfile {
+        source: Option<PathBuf>,
+        name: String,
+        color_idx: usize,
+    },
 }
 
 struct UiApp {
@@ -754,10 +798,14 @@ struct UiApp {
     preview_mode: bool,
     just_authorized: bool,
     request_foreground: bool,
+    hwnd: Option<HWND>,
+    cloud_profiles: Vec<ProfileEntry>,
     active_modal: Option<ConfirmModal>,
     render_modal_cache: Option<ConfirmModal>,
     modal_anim: f32,
     modal_rect: D2D_RECT_F,
+    modal_option_rects: [D2D_RECT_F; 3],
+    modal_color_rects: [D2D_RECT_F; 5],
     confirm_cancel_rect: D2D_RECT_F,
     confirm_yes_rect: D2D_RECT_F,
     buttons: Vec<DockButton>,
@@ -767,6 +815,7 @@ impl UiApp {
     fn new(cfg: AppConfig, i18n: Strings, vault: Vault, initial: Screen, preview_mode: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let pal = cfg.theme.palette;
+        let zero = rect(0.0, 0.0, 0.0, 0.0);
         Self {
             cfg,
             pal,
@@ -785,12 +834,16 @@ impl UiApp {
             preview_mode,
             just_authorized: false,
             request_foreground: false,
+            hwnd: None,
+            cloud_profiles: Vec::new(),
             active_modal: None,
             render_modal_cache: None,
             modal_anim: 0.0,
-            modal_rect: rect(0.0, 0.0, 0.0, 0.0),
-            confirm_cancel_rect: rect(0.0, 0.0, 0.0, 0.0),
-            confirm_yes_rect: rect(0.0, 0.0, 0.0, 0.0),
+            modal_rect: zero,
+            modal_option_rects: [zero; 3],
+            modal_color_rects: [zero; 5],
+            confirm_cancel_rect: zero,
+            confirm_yes_rect: zero,
             buttons: Vec::new(),
         }
     }
@@ -803,6 +856,45 @@ impl UiApp {
     fn open_modal(&mut self, modal: ConfirmModal) {
         self.render_modal_cache = Some(modal.clone());
         self.active_modal = Some(modal);
+    }
+
+    fn trigger_create_choice(&mut self, focus: usize) {
+        self.active_modal = None;
+        let owner = self.hwnd.unwrap_or_default();
+        match focus {
+            0 => {
+                if let Some(src) = profiles::pick_import_source(owner, false, &self.i18n.dialog_pick_archive) {
+                    let suggested = profiles::suggest_name_from_path(&src);
+                    let color_idx = profiles::merged_profiles(&self.cfg, &self.cloud_profiles).len() % DEFAULT_PROFILE_COLORS.len();
+                    self.open_modal(ConfirmModal::NameNewProfile {
+                        source: Some(src),
+                        name: suggested,
+                        color_idx,
+                    });
+                }
+            }
+            1 => {
+                if let Some(src) = profiles::pick_import_source(owner, true, &self.i18n.dialog_pick_folder) {
+                    let suggested = profiles::suggest_name_from_path(&src);
+                    let color_idx = profiles::merged_profiles(&self.cfg, &self.cloud_profiles).len() % DEFAULT_PROFILE_COLORS.len();
+                    self.open_modal(ConfirmModal::NameNewProfile {
+                        source: Some(src),
+                        name: suggested,
+                        color_idx,
+                    });
+                }
+            }
+            _ => {
+                let count = profiles::merged_profiles(&self.cfg, &self.cloud_profiles).len();
+                let suggested = format!("Playthrough {}", count + 1);
+                let color_idx = count % DEFAULT_PROFILE_COLORS.len();
+                self.open_modal(ConfirmModal::NameNewProfile {
+                    source: None,
+                    name: suggested,
+                    color_idx,
+                });
+            }
+        }
     }
 
     fn execute_active_modal(&mut self) {
@@ -836,6 +928,21 @@ impl UiApp {
                     self.start_restore_worker(target, history, true, launch_after);
                 }
             }
+            ConfirmModal::SwitchProfile { target } => {
+                self.start_switch_profile_worker(target);
+            }
+            ConfirmModal::CreateProfileMenu { focus } => {
+                self.trigger_create_choice(focus);
+            }
+            ConfirmModal::NameNewProfile { source, name, color_idx } => {
+                let clean_name = if name.trim().is_empty() {
+                    "Profile".to_string()
+                } else {
+                    name.trim().to_string()
+                };
+                let color = DEFAULT_PROFILE_COLORS[color_idx % DEFAULT_PROFILE_COLORS.len()].to_string();
+                self.start_create_or_import_worker(source, clean_name, color);
+            }
         }
     }
 
@@ -865,7 +972,82 @@ impl UiApp {
             let outcome = sync::run_prelaunch_sync(&vault, &cfg, |p, msg| {
                 let _ = tx.send(WorkerMsg::Progress(p, msg.to_string()));
             });
+            if cfg.profiles_enabled {
+                let cp = sync::fetch_cloud_profiles(&vault, &cfg);
+                if !cp.is_empty() {
+                    let _ = tx.send(WorkerMsg::CloudProfiles(cp));
+                }
+            }
             let _ = tx.send(WorkerMsg::PrelaunchDone(outcome));
+        });
+    }
+
+    fn start_switch_profile_worker(&mut self, target: ProfileEntry) {
+        self.set_screen(Screen::Busy {
+            title: Strings::fmt(&self.i18n.busy_switch_title, &[("name", &target.name)]),
+            subtitle: self.i18n.busy_switch_sub.clone(),
+            progress: 0.08,
+            display_progress: 0.06,
+            is_upload: false,
+        });
+        let tx = self.tx.clone();
+        let mut cfg = self.cfg.clone();
+        let vault = self.vault.clone();
+        let cloud_profiles = self.cloud_profiles.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::Progress(0.15, "Backing up & swapping local saves…".to_string()));
+            if let Err(e) = profiles::switch_profile(&mut cfg, &target) {
+                let _ = tx.send(WorkerMsg::SwitchProfileDone(Err(e)));
+                return;
+            }
+            let outcome = sync::run_prelaunch_sync(&vault, &cfg, |p, msg| {
+                let _ = tx.send(WorkerMsg::Progress(0.25 + p * 0.75, msg.to_string()));
+            });
+            let mut cp = sync::fetch_cloud_profiles(&vault, &cfg);
+            if cp.is_empty() {
+                cp = cloud_profiles;
+            }
+            let _ = tx.send(WorkerMsg::SwitchProfileDone(Ok((cfg, outcome, cp))));
+        });
+    }
+
+    fn start_create_or_import_worker(&mut self, source: Option<PathBuf>, name: String, color: String) {
+        self.set_screen(Screen::Busy {
+            title: Strings::fmt(&self.i18n.busy_import_title, &[("name", &name)]),
+            subtitle: self.i18n.busy_import_sub.clone(),
+            progress: 0.08,
+            display_progress: 0.06,
+            is_upload: true,
+        });
+        let tx = self.tx.clone();
+        let mut cfg = self.cfg.clone();
+        let vault = self.vault.clone();
+        let cloud_profiles = self.cloud_profiles.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::Progress(0.12, "Preparing new profile slot…".to_string()));
+            let created = match source {
+                Some(ref src) => profiles::create_profile_from_import(&cfg, &cloud_profiles, src, &name, "", &color),
+                None => profiles::create_empty_profile(&cfg, &cloud_profiles, &name, "", &color),
+            };
+            let entry = match created {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::SwitchProfileDone(Err(e)));
+                    return;
+                }
+            };
+            let _ = tx.send(WorkerMsg::Progress(0.32, "Parking active saves & switching profile…".to_string()));
+            if let Err(e) = profiles::switch_profile(&mut cfg, &entry) {
+                let _ = tx.send(WorkerMsg::SwitchProfileDone(Err(e)));
+                return;
+            }
+            let merged = profiles::merged_profiles(&cfg, &cloud_profiles);
+            let _ = tx.send(WorkerMsg::Progress(0.45, "Updating cloud profile directory…".to_string()));
+            let _ = sync::publish_cloud_profiles(&vault, &cfg, &merged);
+            let outcome = sync::run_prelaunch_sync(&vault, &cfg, |p, msg| {
+                let _ = tx.send(WorkerMsg::Progress(0.48 + p * 0.52, msg.to_string()));
+            });
+            let _ = tx.send(WorkerMsg::SwitchProfileDone(Ok((cfg, outcome, merged))));
         });
     }
 
@@ -956,6 +1138,29 @@ impl UiApp {
                         *subtitle = sub;
                     }
                 }
+                WorkerMsg::CloudProfiles(list) => {
+                    self.cloud_profiles = list;
+                }
+                WorkerMsg::SwitchProfileDone(res) => match res {
+                    Ok((new_cfg, outcome, cp)) => {
+                        self.cfg = new_cfg;
+                        if !cp.is_empty() {
+                            self.cloud_profiles = cp;
+                        }
+                        let _ = self.tx.send(WorkerMsg::PrelaunchDone(outcome));
+                    }
+                    Err(detail) => {
+                        let stats = crate::archive::scan_saves(&self.cfg.saves_dir).ok();
+                        self.set_screen(Screen::Error {
+                            title: "Profile operation failed".to_string(),
+                            detail,
+                            auth_expired: false,
+                            can_launch_offline: true,
+                            local_stats: stats,
+                            is_post_upload: false,
+                        });
+                    }
+                },
                 WorkerMsg::PrelaunchDone(outcome) => match outcome {
                     SyncOutcome::NotConfigured { local_stats } => {
                         let det = Vault::detect_oauth_json(&self.cfg.root).map(|d| d.filename);
@@ -1088,6 +1293,7 @@ impl UiApp {
                     Ok((meta, stats, history, launch_after)) => {
                         if launch_after {
                             self.closing_result = Some(LauncherResult::LaunchTarget {
+                                active_cfg: self.cfg.clone(),
                                 prelaunch_blake3: stats.blake3,
                                 history,
                                 cloud_active: true,
@@ -1120,6 +1326,7 @@ impl UiApp {
                 WorkerMsg::ResolveLocalDone(res) => match res {
                     Ok((_meta, stats, history)) => {
                         self.closing_result = Some(LauncherResult::LaunchTarget {
+                            active_cfg: self.cfg.clone(),
                             prelaunch_blake3: stats.blake3,
                             history,
                             cloud_active: true,
@@ -1165,10 +1372,74 @@ impl UiApp {
             BtnAction::LaunchNow => {
                 if let Screen::Ready { local_stats, history, .. } = &self.screen {
                     self.closing_result = Some(LauncherResult::LaunchTarget {
+                        active_cfg: self.cfg.clone(),
                         prelaunch_blake3: local_stats.blake3.clone(),
                         history: history.clone(),
                         cloud_active: !self.preview_mode,
                     });
+                }
+            }
+            BtnAction::OpenProfiles => {
+                if let Screen::Ready { headline, badge, latest, history, local_stats, .. } = &self.screen {
+                    let items = profiles::summarize_profiles(&self.cfg, &self.cloud_profiles);
+                    let sel = items.iter().position(|p| p.is_active).unwrap_or(0);
+                    self.set_screen(Screen::Profiles {
+                        items,
+                        selected: sel,
+                        scroll_y: 0.0,
+                        scroll_target: 0.0,
+                        return_to: ProfilesReturn::Ready {
+                            headline: headline.clone(),
+                            badge: badge.clone(),
+                            latest: latest.clone(),
+                            history: history.clone(),
+                            local_stats: local_stats.clone(),
+                        },
+                    });
+                }
+            }
+            BtnAction::BackFromProfiles => {
+                if let Screen::Profiles { return_to, .. } = &self.screen {
+                    let ProfilesReturn::Ready { headline, badge, latest, history, local_stats } = return_to.clone();
+                    self.set_screen(Screen::Ready {
+                        headline,
+                        badge,
+                        latest,
+                        history,
+                        local_stats,
+                        countdown: self.cfg.auto_launch_secs,
+                        countdown_paused: true,
+                    });
+                }
+            }
+            BtnAction::OpenCreateProfile => {
+                self.open_modal(ConfirmModal::CreateProfileMenu { focus: 0 });
+            }
+            BtnAction::SelectProfile => {
+                let pending = if let Screen::Profiles { items, selected, return_to, .. } = &self.screen {
+                    if let Some(item) = items.get(*selected) {
+                        if item.is_active {
+                            let ProfilesReturn::Ready { history, local_stats, .. } = return_to;
+                            self.closing_result = Some(LauncherResult::LaunchTarget {
+                                active_cfg: self.cfg.clone(),
+                                prelaunch_blake3: local_stats.blake3.clone(),
+                                history: history.clone(),
+                                cloud_active: !self.preview_mode,
+                            });
+                            None
+                        } else {
+                            Some(ConfirmModal::SwitchProfile {
+                                target: item.entry.clone(),
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(modal) = pending {
+                    self.open_modal(modal);
                 }
             }
             BtnAction::OpenTimeline => match &self.screen {
@@ -1242,6 +1513,7 @@ impl UiApp {
                         if is_already_active {
                             if launch {
                                 self.closing_result = Some(LauncherResult::LaunchTarget {
+                                    active_cfg: self.cfg.clone(),
                                     prelaunch_blake3: local_stats.blake3.clone(),
                                     history: history.clone(),
                                     cloud_active: !self.preview_mode,
@@ -1297,6 +1569,7 @@ impl UiApp {
                     _ => String::new(),
                 };
                 self.closing_result = Some(LauncherResult::LaunchTarget {
+                    active_cfg: self.cfg.clone(),
                     prelaunch_blake3: blake,
                     history: Vec::new(),
                     cloud_active: false,
@@ -1310,11 +1583,32 @@ impl UiApp {
         if self.closing_result.is_some() {
             return;
         }
-        if self.active_modal.is_some() {
-            match action {
-                UiAction::Confirm => self.execute_active_modal(),
-                UiAction::Back => self.active_modal = None,
-                _ => {}
+        if let Some(ref mut modal) = self.active_modal {
+            match modal {
+                ConfirmModal::CreateProfileMenu { focus } => match action {
+                    UiAction::Up => *focus = focus.saturating_sub(1),
+                    UiAction::Down => *focus = (*focus + 1).min(2),
+                    UiAction::Confirm => self.execute_active_modal(),
+                    UiAction::Back => self.active_modal = None,
+                    _ => {}
+                },
+                ConfirmModal::NameNewProfile { color_idx, .. } => match action {
+                    UiAction::Left => {
+                        let n = DEFAULT_PROFILE_COLORS.len();
+                        *color_idx = (*color_idx + n - 1) % n;
+                    }
+                    UiAction::Right => {
+                        *color_idx = (*color_idx + 1) % DEFAULT_PROFILE_COLORS.len();
+                    }
+                    UiAction::Confirm => self.execute_active_modal(),
+                    UiAction::Back => self.active_modal = None,
+                    _ => {}
+                },
+                _ => match action {
+                    UiAction::Confirm => self.execute_active_modal(),
+                    UiAction::Back => self.active_modal = None,
+                    _ => {}
+                },
             }
             return;
         }
@@ -1327,12 +1621,34 @@ impl UiApp {
             Screen::Ready { countdown_paused, .. } => match action {
                 UiAction::Confirm => self.handle_button(BtnAction::LaunchNow, post_history),
                 UiAction::Timeline => self.handle_button(BtnAction::OpenTimeline, post_history),
+                UiAction::AltPrimary if self.cfg.profiles_enabled => self.handle_button(BtnAction::OpenProfiles, post_history),
                 UiAction::Back => self.handle_button(BtnAction::CloseApp, post_history),
                 UiAction::Up | UiAction::Down | UiAction::Left | UiAction::Right => {
                     *countdown_paused = true;
                 }
                 _ => {}
             },
+            Screen::Profiles { items, selected, scroll_target, .. } => {
+                let len = items.len();
+                match action {
+                    UiAction::Up => {
+                        if *selected > 0 {
+                            *selected -= 1;
+                            ensure_visible_stride(*selected, scroll_target, 62.0, 56.0);
+                        }
+                    }
+                    UiAction::Down => {
+                        if *selected + 1 < len {
+                            *selected += 1;
+                            ensure_visible_stride(*selected, scroll_target, 62.0, 56.0);
+                        }
+                    }
+                    UiAction::Confirm => self.handle_button(BtnAction::SelectProfile, post_history),
+                    UiAction::AltPrimary | UiAction::Timeline => self.handle_button(BtnAction::OpenCreateProfile, post_history),
+                    UiAction::Back => self.handle_button(BtnAction::BackFromProfiles, post_history),
+                    _ => {}
+                }
+            }
             Screen::Timeline { history, selected, scroll_target, .. } => {
                 let len = history.len();
                 match action {
@@ -1435,6 +1751,7 @@ impl UiApp {
                     *countdown -= dt;
                     if *countdown <= 0.0 {
                         self.closing_result = Some(LauncherResult::LaunchTarget {
+                            active_cfg: self.cfg.clone(),
                             prelaunch_blake3: local_stats.blake3.clone(),
                             history: history.clone(),
                             cloud_active: !self.preview_mode,
@@ -1442,7 +1759,8 @@ impl UiApp {
                     }
                 }
             }
-            Screen::Timeline { scroll_y, scroll_target, .. } => {
+            Screen::Timeline { scroll_y, scroll_target, .. }
+            | Screen::Profiles { scroll_y, scroll_target, .. } => {
                 let k = 1.0 - (-16.0 * dt).exp();
                 *scroll_y += (*scroll_target - *scroll_y) * k;
             }
@@ -1500,6 +1818,23 @@ impl UiApp {
                         rect: rect(0.0, 0.0, 0.0, 0.0),
                     });
                 }
+                if self.cfg.profiles_enabled {
+                    let count = profiles::merged_profiles(&self.cfg, &self.cloud_profiles).len();
+                    let label = if count > 1 {
+                        Strings::fmt(&self.i18n.btn_profiles_count, &[("count", &count.to_string())])
+                    } else {
+                        self.i18n.btn_profiles.clone()
+                    };
+                    btns.push(DockButton {
+                        action: BtnAction::OpenProfiles,
+                        gamepad_key: "X",
+                        gamepad_col: COL_XBOX_X,
+                        kb_key: "X",
+                        label,
+                        style: BtnStyle::Secondary,
+                        rect: rect(0.0, 0.0, 0.0, 0.0),
+                    });
+                }
                 btns.push(DockButton {
                     action: BtnAction::LaunchNow,
                     gamepad_key: "A",
@@ -1509,6 +1844,41 @@ impl UiApp {
                     style: BtnStyle::Primary,
                     rect: rect(0.0, 0.0, 0.0, 0.0),
                 });
+            }
+            Screen::Profiles { items, selected, .. } => {
+                btns.push(DockButton {
+                    action: BtnAction::BackFromProfiles,
+                    gamepad_key: "B",
+                    gamepad_col: COL_XBOX_B,
+                    kb_key: "ESC",
+                    label: self.i18n.btn_back.clone(),
+                    style: BtnStyle::Ghost,
+                    rect: rect(0.0, 0.0, 0.0, 0.0),
+                });
+                btns.push(DockButton {
+                    action: BtnAction::OpenCreateProfile,
+                    gamepad_key: "X",
+                    gamepad_col: COL_XBOX_X,
+                    kb_key: "X",
+                    label: self.i18n.btn_new_import.clone(),
+                    style: BtnStyle::Secondary,
+                    rect: rect(0.0, 0.0, 0.0, 0.0),
+                });
+                if let Some(sel) = items.get(*selected) {
+                    btns.push(DockButton {
+                        action: BtnAction::SelectProfile,
+                        gamepad_key: "A",
+                        gamepad_col: COL_XBOX_A,
+                        kb_key: "ENTER",
+                        label: if sel.is_active {
+                            self.i18n.btn_launch_profile.clone()
+                        } else {
+                            self.i18n.btn_use_profile.clone()
+                        },
+                        style: BtnStyle::Primary,
+                        rect: rect(0.0, 0.0, 0.0, 0.0),
+                    });
+                }
             }
             Screen::Timeline { history, selected, active_blake3, return_to, .. } => {
                 btns.push(DockButton {
@@ -1751,6 +2121,9 @@ impl UiApp {
             Screen::Timeline { history, active_blake3, selected, scroll_y, .. } => {
                 self.render_timeline(gfx, history, active_blake3, *selected, *scroll_y, slide_y, ease);
             }
+            Screen::Profiles { items, selected, scroll_y, .. } => {
+                self.render_profiles(gfx, items, *selected, *scroll_y, slide_y, ease);
+            }
             Screen::Conflict { local_stats, cloud_latest, focus_cloud, .. } => {
                 self.render_conflict(gfx, local_stats, cloud_latest, *focus_cloud, slide_y, ease);
             }
@@ -1933,7 +2306,7 @@ impl UiApp {
         }
 
         let (dot_col, status_txt): (D2D1_COLOR_F, &str) = match &self.screen {
-            Screen::Ready { .. } | Screen::Timeline { .. } | Screen::UploadDone { .. } => (self.pal.accent_success, &self.i18n.pill_connected),
+            Screen::Ready { .. } | Screen::Timeline { .. } | Screen::Profiles { .. } | Screen::UploadDone { .. } => (self.pal.accent_success, &self.i18n.pill_connected),
             Screen::Busy { .. } => (self.pal.accent_primary, &self.i18n.pill_syncing),
             Screen::Conflict { .. } => (self.pal.accent_warning, &self.i18n.pill_conflict),
             Screen::Error { .. } => (self.pal.accent_danger, &self.i18n.pill_offline),
@@ -1972,6 +2345,23 @@ impl UiApp {
             rect(38.0, HERO_H - 30.0, 560.0, 22.0),
             with_alpha(COL_TEXT_SUB, 0.88),
         );
+
+        if self.cfg.profiles_enabled && !self.cfg.active_profile_name.is_empty() {
+            let prof_col = parse_hex_color(&self.cfg.active_profile_color, 1.0, self.pal.accent_success);
+            let prof_txt = format!("{}: {}", self.i18n.profile_pill_prefix, self.cfg.active_profile_name.to_ascii_uppercase());
+            let pw = (prof_txt.chars().count() as f32 * 7.2 + 38.0).clamp(136.0, 320.0);
+            let pr = rect(WIN_W - 36.0 - pw, HERO_H - 34.0, pw, 26.0);
+            gfx.fill_rr(pr, 13.0, with_alpha(self.pal.bg, 0.78));
+            gfx.stroke_rr(pr, 13.0, with_alpha(prof_col, 0.55), 1.1);
+            let dot_b = gfx.brush(prof_col);
+            unsafe {
+                gfx.rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { X: pr.left + 14.0, Y: pr.top + 13.0 }, radiusX: 4.0, radiusY: 4.0 },
+                    &dot_b,
+                );
+            }
+            gfx.draw_text(&prof_txt, &gfx.fmt_section, rect(pr.left + 24.0, pr.top, pw - 32.0, 26.0), COL_TEXT);
+        }
     }
 
     fn render_busy(&self, gfx: &GfxResources, title: &str, subtitle: &str, progress: f32, is_upload: bool, slide_y: f32, ease: f32) {
@@ -2309,6 +2699,172 @@ impl UiApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_profiles(
+        &self,
+        gfx: &GfxResources,
+        items: &[ProfileSummary],
+        selected: usize,
+        scroll_y: f32,
+        slide_y: f32,
+        ease: f32,
+    ) {
+        let header_y = 252.0 + slide_y;
+        gfx.draw_text(
+            &self.i18n.profiles_header,
+            &gfx.fmt_section,
+            rect(38.0, header_y, 520.0, 24.0),
+            with_alpha(self.pal.accent_secondary, ease),
+        );
+        gfx.draw_shield(WIN_W - 350.0, header_y + 12.0, 0.72, with_alpha(self.pal.accent_success, 0.85 * ease));
+        gfx.draw_text_right(
+            &self.i18n.profiles_backup_note,
+            &gfx.fmt_small,
+            rect(WIN_W - 340.0, header_y, 302.0, 24.0),
+            with_alpha(COL_TEXT_SUB, ease),
+        );
+
+        let list_r = rect(36.0, 282.0 + slide_y, WIN_W - 72.0, 238.0);
+        gfx.fill_rr(list_r, 14.0, with_alpha(self.pal.surface, 0.88 * ease));
+        gfx.stroke_rr(list_r, 14.0, with_alpha(COL_BORDER, ease), 1.0);
+
+        let inner = rect(list_r.left + 10.0, list_r.top + 8.0, list_r.right - list_r.left - 28.0, list_r.bottom - list_r.top - 16.0);
+        unsafe {
+            gfx.rt.PushAxisAlignedClip(&inner, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let row_h = 56.0;
+        let stride = 62.0;
+
+        for (idx, item) in items.iter().enumerate() {
+            let y = inner.top + (idx as f32) * stride - scroll_y;
+            if y + row_h < inner.top - 10.0 || y > inner.bottom + 10.0 {
+                continue;
+            }
+            let rr = rect(inner.left + 2.0, y, inner.right - inner.left - 4.0, row_h);
+            let is_sel = idx == selected;
+            let is_hov = self.active_modal.is_none() && hit(rr, self.mouse_x, self.mouse_y) && hit(inner, self.mouse_x, self.mouse_y);
+            let is_active = item.is_active;
+            let prof_col = parse_hex_color(&item.entry.color, 1.0, self.pal.accent_success);
+
+            let bg = if is_sel {
+                with_alpha(self.pal.surface_hi, 0.98 * ease)
+            } else if is_active {
+                rgba(0x13, 0x2A, 0x26, 0.88 * ease)
+            } else if is_hov {
+                with_alpha(self.pal.surface_hi, 0.72 * ease)
+            } else {
+                with_alpha(self.pal.surface, 0.68 * ease)
+            };
+            gfx.fill_rr(rr, 10.0, bg);
+            if is_active && is_sel {
+                gfx.fill_rr(rr, 10.0, with_alpha(COL_XBOX_A, 0.08 * ease));
+            }
+            let border_col = if is_sel {
+                with_alpha(self.pal.accent_primary, 0.82 * ease)
+            } else if is_active {
+                with_alpha(COL_XBOX_A, 0.60 * ease)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0.07 * ease)
+            };
+            gfx.stroke_rr(rr, 10.0, border_col, if is_sel || is_active { 1.35 } else { 1.0 });
+
+            // Left color bar (profile color; focus gradient when selected)
+            if is_sel {
+                let acc = gfx.linear_grad(rr.left, rr.top, rr.left, rr.bottom, &[
+                    (0.0, self.pal.accent_primary),
+                    (1.0, self.pal.accent_secondary),
+                ]);
+                unsafe {
+                    gfx.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: rect(rr.left, rr.top + 6.0, 4.0, row_h - 12.0), radiusX: 2.0, radiusY: 2.0 },
+                        &acc,
+                    );
+                }
+            } else {
+                gfx.fill_rr(rect(rr.left, rr.top + 6.0, 4.0, row_h - 12.0), 2.0, with_alpha(prof_col, 0.92 * ease));
+            }
+            if is_active && is_sel {
+                gfx.fill_rr(rect(rr.right - 4.0, rr.top + 6.0, 4.0, row_h - 12.0), 2.0, with_alpha(COL_XBOX_A, 0.92 * ease));
+            }
+
+            // Profile color dot
+            let dot_x = rr.left + 26.0;
+            let dot_y = rr.top + row_h * 0.5;
+            let dg = gfx.brush(with_alpha(prof_col, 0.25 * ease));
+            let db = gfx.brush(with_alpha(prof_col, ease));
+            unsafe {
+                gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: dot_x, Y: dot_y }, radiusX: 9.0, radiusY: 9.0 }, &dg);
+                gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: dot_x, Y: dot_y }, radiusX: 5.0, radiusY: 5.0 }, &db);
+            }
+
+            let has_desc = !item.entry.description.is_empty();
+            if has_desc {
+                gfx.draw_text(&item.entry.name, &gfx.fmt_btn, rect(rr.left + 46.0, rr.top + 6.0, 320.0, 24.0), with_alpha(COL_TEXT, ease));
+                gfx.draw_text(&item.entry.description, &gfx.fmt_small, rect(rr.left + 46.0, rr.top + 30.0, 340.0, 20.0), with_alpha(COL_TEXT_SUB, ease));
+            } else {
+                gfx.draw_text(&item.entry.name, &gfx.fmt_btn, rect(rr.left + 46.0, rr.top, 320.0, row_h), with_alpha(COL_TEXT, ease));
+            }
+
+            // Active badge or Cloud-Only badge
+            if is_active {
+                let aw = (self.i18n.badge_active.chars().count() as f32 * 7.6 + 34.0).clamp(92.0, 148.0);
+                let ar = rect(rr.left + 392.0, rr.top + 15.0, aw, 26.0);
+                gfx.fill_rr(ar, 13.0, with_alpha(COL_XBOX_A, 0.24 * ease));
+                gfx.stroke_rr(ar, 13.0, with_alpha(COL_XBOX_A, 0.85 * ease), 1.25);
+                let adx = ar.left + 13.0;
+                let ady = (ar.top + ar.bottom) * 0.5;
+                let agb = gfx.brush(with_alpha(COL_XBOX_A, 0.32 * ease));
+                let adb = gfx.brush(with_alpha(COL_XBOX_A, ease));
+                unsafe {
+                    gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: adx, Y: ady }, radiusX: 6.0, radiusY: 6.0 }, &agb);
+                    gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: adx, Y: ady }, radiusX: 3.3, radiusY: 3.3 }, &adb);
+                }
+                gfx.draw_text(&self.i18n.badge_active, &gfx.fmt_section, rect(ar.left + 23.0, ar.top, aw - 28.0, 26.0), with_alpha(COL_XBOX_A, ease));
+            } else if !item.has_local && item.in_cloud {
+                let cw = (self.i18n.profile_cloud_only.chars().count() as f32 * 7.4 + 24.0).clamp(112.0, 168.0);
+                let cr = rect(rr.left + 392.0, rr.top + 15.0, cw, 26.0);
+                gfx.fill_rr(cr, 13.0, with_alpha(COL_XBOX_X, 0.16 * ease));
+                gfx.stroke_rr(cr, 13.0, with_alpha(COL_XBOX_X, 0.55 * ease), 1.0);
+                gfx.draw_text_center(&self.i18n.profile_cloud_only, &gfx.fmt_section, cr, with_alpha(COL_XBOX_X, ease));
+            }
+
+            // Right side metadata
+            let right_str = if item.has_local {
+                let ts = if item.local_mtime > 0 {
+                    format!(" · {}", format_local_time(item.local_mtime, &self.i18n))
+                } else {
+                    String::new()
+                };
+                format!("{} {} · {}{}", item.local_files, self.i18n.files_word, format_bytes(item.local_bytes), ts)
+            } else if item.in_cloud {
+                format!("id: {}", item.entry.id)
+            } else {
+                self.i18n.profile_empty_slot.clone()
+            };
+            gfx.draw_text_right(
+                &right_str,
+                &gfx.fmt_mono,
+                rect(rr.right - 340.0, rr.top, 324.0, row_h),
+                with_alpha(if is_sel { COL_TEXT } else { COL_TEXT_SUB }, ease),
+            );
+        }
+
+        unsafe { gfx.rt.PopAxisAlignedClip(); }
+
+        let total_h = (items.len() as f32) * stride;
+        let view_h = inner.bottom - inner.top;
+        if total_h > view_h {
+            let track_x = list_r.right - 11.0;
+            gfx.fill_rr(rect(track_x, inner.top, 4.0, view_h), 2.0, rgba(0xFF, 0xFF, 0xFF, 0.08));
+            let thumb_h = (view_h * (view_h / total_h)).clamp(28.0, view_h);
+            let max_scroll = (total_h - view_h).max(1.0);
+            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = inner.top + frac * (view_h - thumb_h);
+            gfx.fill_rr(rect(track_x, thumb_y, 4.0, thumb_h), 2.0, with_alpha(self.pal.accent_primary, 0.85));
+        }
+    }
+
     fn render_conflict(
         &self,
         gfx: &GfxResources,
@@ -2516,6 +3072,9 @@ impl UiApp {
         let (mw, mh) = match modal_kind {
             ConfirmModal::Exit => (480.0, 212.0),
             ConfirmModal::Restore { .. } => (536.0, 286.0),
+            ConfirmModal::SwitchProfile { .. } => (536.0, 250.0),
+            ConfirmModal::CreateProfileMenu { .. } => (528.0, 344.0),
+            ConfirmModal::NameNewProfile { .. } => (528.0, 294.0),
         };
         let mx = (WIN_W - mw) * 0.5;
         let my = (WIN_H - mh) * 0.5 + (1.0 - e) * 16.0;
@@ -2525,6 +3084,8 @@ impl UiApp {
         let accent_top = match modal_kind {
             ConfirmModal::Exit => self.pal.accent_primary,
             ConfirmModal::Restore { .. } => self.pal.accent_warning,
+            ConfirmModal::SwitchProfile { .. } => self.pal.accent_success,
+            ConfirmModal::CreateProfileMenu { .. } | ConfirmModal::NameNewProfile { .. } => COL_XBOX_X,
         };
         let halo = gfx.radial_grad(mx + mw * 0.5, my + mh * 0.5, mw * 0.65, mh * 0.85, &[
             (0.0, with_alpha(accent_top, 0.20 * e)),
@@ -2594,6 +3155,76 @@ impl UiApp {
                     self.i18n.modal_restore_yes_only.clone()
                 }
             }
+            ConfirmModal::SwitchProfile { target } => {
+                let target_col = parse_hex_color(&target.color, 1.0, self.pal.accent_success);
+                gfx.draw_shield(mx + 44.0, my + 47.0, 1.15, with_alpha(target_col, e));
+                gfx.draw_text(&self.i18n.modal_switch_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+
+                let badge_r = rect(mx + 30.0, my + 78.0, mw - 60.0, 42.0);
+                gfx.fill_rr(badge_r, 11.0, with_alpha(self.pal.bg, 0.86 * e));
+                gfx.stroke_rr(badge_r, 11.0, with_alpha(target_col, 0.45 * e), 1.0);
+                let flow = format!("{}   →   {}", self.cfg.active_profile_name, target.name);
+                gfx.draw_text_center(&flow, &gfx.fmt_btn, badge_r, with_alpha(COL_TEXT, e));
+
+                let note = Strings::fmt(
+                    &self.i18n.modal_switch_note,
+                    &[("from", &self.cfg.active_profile_name), ("to", &target.name)],
+                );
+                gfx.draw_text(&note, &gfx.fmt_subtitle, rect(mx + 30.0, my + 132.0, mw - 60.0, 48.0), with_alpha(COL_TEXT_SUB, e));
+                self.i18n.modal_switch_yes.clone()
+            }
+            ConfirmModal::CreateProfileMenu { focus } => {
+                gfx.draw_shield(mx + 44.0, my + 47.0, 1.15, with_alpha(COL_XBOX_X, e));
+                gfx.draw_text(&self.i18n.modal_create_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+                gfx.draw_text(&self.i18n.modal_create_sub, &gfx.fmt_small, rect(mx + 30.0, my + 72.0, mw - 60.0, 26.0), with_alpha(COL_TEXT_SUB, e));
+
+                let opts = [
+                    (&self.i18n.modal_create_zip, self.pal.accent_primary),
+                    (&self.i18n.modal_create_folder, self.pal.accent_secondary),
+                    (&self.i18n.modal_create_empty, self.pal.accent_success),
+                ];
+                for (i, (label, col)) in opts.iter().enumerate() {
+                    let opt_r = rect(mx + 30.0, my + 108.0 + (i as f32) * 52.0, mw - 60.0, 44.0);
+                    self.modal_option_rects[i] = opt_r;
+                    let sel = *focus == i;
+                    let hov = hit(opt_r, self.mouse_x, self.mouse_y);
+                    gfx.fill_rr(opt_r, 10.0, with_alpha(self.pal.surface_hi, if sel || hov { 0.98 * e } else { 0.65 * e }));
+                    gfx.stroke_rr(opt_r, 10.0, if sel { with_alpha(*col, 0.85 * e) } else { rgba(0xFF, 0xFF, 0xFF, 0.10 * e) }, if sel { 1.4 } else { 1.0 });
+                    gfx.fill_rr(rect(opt_r.left, opt_r.top + 8.0, 4.0, 28.0), 2.0, with_alpha(*col, if sel { e } else { 0.45 * e }));
+                    gfx.draw_text(label, &gfx.fmt_btn, rect(opt_r.left + 18.0, opt_r.top, opt_r.right - opt_r.left - 32.0, 44.0), with_alpha(COL_TEXT, e));
+                }
+                self.i18n.btn_use_profile.clone()
+            }
+            ConfirmModal::NameNewProfile { name, color_idx, .. } => {
+                let col = parse_hex_color(DEFAULT_PROFILE_COLORS[*color_idx % DEFAULT_PROFILE_COLORS.len()], 1.0, self.pal.accent_success);
+                gfx.draw_shield(mx + 44.0, my + 47.0, 1.15, with_alpha(col, e));
+                gfx.draw_text(&self.i18n.modal_name_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+                gfx.draw_text(&self.i18n.modal_name_hint, &gfx.fmt_small, rect(mx + 30.0, my + 74.0, mw - 60.0, 22.0), with_alpha(COL_TEXT_SUB, e));
+
+                let input_r = rect(mx + 30.0, my + 104.0, mw - 60.0, 46.0);
+                gfx.fill_rr(input_r, 10.0, with_alpha(self.pal.bg, 0.92 * e));
+                gfx.stroke_rr(input_r, 10.0, with_alpha(col, 0.78 * e), 1.4);
+                let caret = if ((self.time * 2.2) as i32) % 2 == 0 { "│" } else { "" };
+                let shown = format!("{name}{caret}");
+                gfx.draw_text(&shown, &gfx.fmt_btn, rect(input_r.left + 16.0, input_r.top, input_r.right - input_r.left - 32.0, 46.0), with_alpha(COL_TEXT, e));
+
+                // 5 color swatches
+                let cy = my + 178.0;
+                for (i, hex) in DEFAULT_PROFILE_COLORS.iter().enumerate() {
+                    let cx = mx + 52.0 + (i as f32) * 44.0;
+                    let sw_col = parse_hex_color(hex, 1.0, self.pal.accent_success);
+                    let sw_r = rect(cx - 15.0, cy - 15.0, 30.0, 30.0);
+                    self.modal_color_rects[i] = sw_r;
+                    let sb = gfx.brush(with_alpha(sw_col, e));
+                    unsafe {
+                        gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: cx, Y: cy }, radiusX: 11.0, radiusY: 11.0 }, &sb);
+                    }
+                    if *color_idx == i {
+                        gfx.draw_arc(cx, cy, 15.0, 0.0, PI * 1.999, with_alpha(COL_TEXT, e), 1.8);
+                    }
+                }
+                self.i18n.modal_name_yes.clone()
+            }
         };
 
         let btn_h = 44.0;
@@ -2661,6 +3292,13 @@ impl UiApp {
                     &self.i18n.dock_hint_timeline_gp
                 } else {
                     &self.i18n.dock_hint_timeline_kb
+                }
+            }
+            Screen::Profiles { .. } => {
+                if self.input_mode == InputMode::Gamepad {
+                    &self.i18n.dock_hint_profiles_gp
+                } else {
+                    &self.i18n.dock_hint_profiles_kb
                 }
             }
             Screen::Conflict { .. } => &self.i18n.dock_hint_conflict,
@@ -2734,10 +3372,13 @@ impl UiApp {
 }
 
 fn ensure_visible(selected: usize, scroll_target: &mut f32) {
-    let stride = 56.0;
+    ensure_visible_stride(selected, scroll_target, 56.0, 50.0);
+}
+
+fn ensure_visible_stride(selected: usize, scroll_target: &mut f32, stride: f32, row_h: f32) {
     let view_h = 222.0;
     let item_top = (selected as f32) * stride;
-    let item_bot = item_top + 50.0;
+    let item_bot = item_top + row_h;
     if item_top < *scroll_target {
         *scroll_target = item_top;
     } else if item_bot > *scroll_target + view_h {
@@ -2750,6 +3391,7 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let (hwnd, px_w, px_h, dpi) = create_window(&app.cfg)?;
+    app.hwnd = Some(hwnd);
     let gfx = GfxResources::new(hwnd, px_w, px_h, dpi, &app.cfg.theme)?;
     let mut gamepad = GamepadPoller::new();
     let mut last_tick = Instant::now();
@@ -2769,20 +3411,40 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
         for ev in events {
             match ev {
                 WinEvent::Close => app.request_exit(),
+                WinEvent::Char(ch) => {
+                    if let Some(ConfirmModal::NameNewProfile { name, .. }) = &mut app.active_modal {
+                        if ch == '\u{8}' {
+                            name.pop();
+                        } else if !ch.is_control() && name.chars().count() < 28 {
+                            name.push(ch);
+                        }
+                    }
+                }
                 WinEvent::KeyDown(vk) => {
                     app.input_mode = InputMode::KeyboardMouse;
-                    let act = match VIRTUAL_KEY(vk as u16) {
-                        VK_RETURN | VK_SPACE => Some(UiAction::Confirm),
-                        VK_ESCAPE => Some(UiAction::Back),
-                        VK_Y | VK_R => Some(UiAction::Timeline),
-                        VK_X => Some(UiAction::AltPrimary),
-                        VK_UP => Some(UiAction::Up),
-                        VK_DOWN => Some(UiAction::Down),
-                        VK_LEFT => Some(UiAction::Left),
-                        VK_RIGHT => Some(UiAction::Right),
-                        VK_PRIOR => Some(UiAction::PageUp),
-                        VK_NEXT => Some(UiAction::PageDown),
-                        _ => None,
+                    let typing_name = matches!(app.active_modal, Some(ConfirmModal::NameNewProfile { .. }));
+                    let act = if typing_name {
+                        match VIRTUAL_KEY(vk as u16) {
+                            VK_RETURN => Some(UiAction::Confirm),
+                            VK_ESCAPE => Some(UiAction::Back),
+                            VK_LEFT => Some(UiAction::Left),
+                            VK_RIGHT => Some(UiAction::Right),
+                            _ => None,
+                        }
+                    } else {
+                        match VIRTUAL_KEY(vk as u16) {
+                            VK_RETURN | VK_SPACE => Some(UiAction::Confirm),
+                            VK_ESCAPE => Some(UiAction::Back),
+                            VK_Y | VK_R => Some(UiAction::Timeline),
+                            VK_X => Some(UiAction::AltPrimary),
+                            VK_UP => Some(UiAction::Up),
+                            VK_DOWN => Some(UiAction::Down),
+                            VK_LEFT => Some(UiAction::Left),
+                            VK_RIGHT => Some(UiAction::Right),
+                            VK_PRIOR => Some(UiAction::PageUp),
+                            VK_NEXT => Some(UiAction::PageDown),
+                            _ => None,
+                        }
                     };
                     if let Some(a) = act {
                         app.handle_action(a, post_history);
@@ -2794,12 +3456,18 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                         app.mouse_y = y;
                         app.input_mode = InputMode::KeyboardMouse;
                     }
-                    let over_interactive = if app.active_modal.is_some() {
-                        hit(app.confirm_cancel_rect, x, y) || hit(app.confirm_yes_rect, x, y)
+                    let over_interactive = if let Some(ref modal) = app.active_modal {
+                        hit(app.confirm_cancel_rect, x, y)
+                            || hit(app.confirm_yes_rect, x, y)
+                            || (matches!(modal, ConfirmModal::CreateProfileMenu { .. })
+                                && app.modal_option_rects.iter().any(|r| hit(*r, x, y)))
+                            || (matches!(modal, ConfirmModal::NameNewProfile { .. })
+                                && app.modal_color_rects.iter().any(|r| hit(*r, x, y)))
                     } else {
                         hit(rect(WIN_W - 48.0, 18.0, 30.0, 30.0), x, y)
                             || app.buttons.iter().any(|b| hit(b.rect, x, y))
-                            || matches!(app.screen, Screen::Timeline { .. }) && hit(rect(46.0, 290.0, WIN_W - 100.0, 222.0), x, y)
+                            || matches!(app.screen, Screen::Timeline { .. } | Screen::Profiles { .. })
+                                && hit(rect(46.0, 290.0, WIN_W - 100.0, 222.0), x, y)
                             || matches!(app.screen, Screen::Conflict { .. }) && hit(rect(36.0, 322.0, WIN_W - 72.0, 192.0), x, y)
                     };
                     unsafe {
@@ -2814,6 +3482,18 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                     app.input_mode = InputMode::KeyboardMouse;
 
                     if app.active_modal.is_some() {
+                        if matches!(app.active_modal, Some(ConfirmModal::CreateProfileMenu { .. })) {
+                            if let Some(idx) = app.modal_option_rects.iter().position(|r| hit(*r, x, y)) {
+                                app.trigger_create_choice(idx);
+                                continue;
+                            }
+                        }
+                        if let Some(ConfirmModal::NameNewProfile { color_idx, .. }) = &mut app.active_modal {
+                            if let Some(idx) = app.modal_color_rects.iter().position(|r| hit(*r, x, y)) {
+                                *color_idx = idx;
+                                continue;
+                            }
+                        }
                         if hit(app.confirm_yes_rect, x, y) {
                             app.execute_active_modal();
                         } else if hit(app.confirm_cancel_rect, x, y) || !hit(app.modal_rect, x, y) {
@@ -2843,6 +3523,15 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                             }
                         }
                     }
+                    if let Screen::Profiles { items, selected, scroll_y, .. } = &mut app.screen {
+                        let inner = rect(46.0, 290.0, WIN_W - 100.0, 222.0);
+                        if hit(inner, x, y) {
+                            let idx = (((y - inner.top) + *scroll_y) / 62.0) as usize;
+                            if idx < items.len() {
+                                *selected = idx;
+                            }
+                        }
+                    }
                     if let Screen::Conflict { focus_cloud, .. } = &mut app.screen {
                         let card_w = (WIN_W - 72.0 - 20.0) * 0.5;
                         if hit(rect(36.0, 322.0, card_w, 192.0), x, y) {
@@ -2865,6 +3554,15 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                                 app.handle_button(BtnAction::RestoreAndLaunch, post_history);
                             }
                         }
+                    } else if let Screen::Profiles { items, selected, scroll_y, .. } = &mut app.screen {
+                        let inner = rect(46.0, 290.0, WIN_W - 100.0, 222.0);
+                        if hit(inner, x, y) {
+                            let idx = (((y - inner.top) + *scroll_y) / 62.0) as usize;
+                            if idx < items.len() {
+                                *selected = idx;
+                                app.handle_button(BtnAction::SelectProfile, post_history);
+                            }
+                        }
                     } else if let Screen::Conflict { focus_cloud, .. } = &mut app.screen {
                         let card_w = (WIN_W - 72.0 - 20.0) * 0.5;
                         if hit(rect(36.0, 322.0, card_w, 192.0), x, y) {
@@ -2883,6 +3581,10 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                     if let Screen::Timeline { history, scroll_target, .. } = &mut app.screen {
                         let max_scroll = ((history.len() as f32) * 56.0 - 222.0).max(0.0);
                         let step = -(delta as f32 / 120.0) * 56.0;
+                        *scroll_target = (*scroll_target + step).clamp(0.0, max_scroll);
+                    } else if let Screen::Profiles { items, scroll_target, .. } = &mut app.screen {
+                        let max_scroll = ((items.len() as f32) * 62.0 - 222.0).max(0.0);
+                        let step = -(delta as f32 / 120.0) * 62.0;
                         *scroll_target = (*scroll_target + step).clamp(0.0, max_scroll);
                     }
                 }
