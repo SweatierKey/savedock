@@ -1,0 +1,14 @@
+/target/
+*.exe
+*.pdb
+*.dpapi
+rclone.conf
+client_secret*.json
+savedock.json
+savedock-state.json
+saves/
+saves-backup/
+logs/
+/theme/
+*.tar.gz
+*.part

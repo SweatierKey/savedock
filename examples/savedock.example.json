@@ -1,0 +1,52 @@
+{
+  "app": {
+    "id": "my-game",
+    "title": "My Awesome Game",
+    "subtitle": "SaveDock Cloud Sync",
+    "badge": "DESKTOP · 1440P",
+    "saves_dir": "./saves",
+    "backup_dir": "./saves-backup",
+    "logs_dir": "./logs",
+    "state_file": "./savedock-state.json",
+    "rclone_path": "./tools/rclone.exe",
+    "device_name": "",
+    "cloud_sync": true,
+    "max_snapshots": 30,
+    "auto_launch_secs": 3.2
+  },
+  "launch": {
+    "executable": "./game.exe",
+    "args": ["--fullscreen"],
+    "working_dir": ".",
+    "env_file": "",
+    "env": {},
+    "path_env": {},
+    "required_files": ["./game.exe"],
+    "log_file": "./logs/latest.log",
+    "previous_log_file": "./logs/previous.log",
+    "hide_console": true,
+    "pass_extra_args": true
+  },
+  "theme": {
+    "dir": "./theme",
+    "hero": "hero.png",
+    "logo": "logo.png",
+    "icon": "icon.ico",
+    "palette": {
+      "bg": "#0D0816",
+      "surface": "#170F26",
+      "surface_hi": "#221638",
+      "dock": "#110A1D",
+      "accent_primary": "#E84797",
+      "accent_secondary": "#FF8A5B",
+      "accent_tertiary": "#6C5CE7",
+      "accent_success": "#5EEAD4",
+      "accent_warning": "#FBBF24",
+      "accent_danger": "#FB7185"
+    }
+  },
+  "i18n": {
+    "language": "auto",
+    "locales_dir": "./locales"
+  }
+}
