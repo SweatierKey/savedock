@@ -68,9 +68,10 @@ fn main() {
 
     if self_test {
         let mut report = String::new();
+        let i18n_check = Strings::load(&cfg.language, &cfg.locales_dir);
         report.push_str(&format!(
-            "APP_ID={}\nDEVICE={}\nREMOTE_PREFIX={}\n",
-            cfg.app_id, cfg.device_name, cfg.remote_prefix
+            "APP_ID={}\nDEVICE={}\nREMOTE_PREFIX={}\nI18N_OK: active={}\n",
+            cfg.app_id, cfg.device_name, cfg.remote_prefix, i18n_check.badge_active
         ));
         match vault.self_test_dpapi() {
             Ok(()) => report.push_str("DPAPI_OK\n"),

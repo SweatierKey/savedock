@@ -8,7 +8,6 @@ static BUILTIN_EN: &str = include_str!("../locales/en.json");
 static BUILTIN_IT: &str = include_str!("../locales/it.json");
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
 pub struct Strings {
     pub pill_connected: String,
     pub pill_syncing: String,
@@ -147,6 +146,17 @@ impl Strings {
         }
     }
 
+    fn from_json_with_en_fallback(raw: &str) -> Option<Self> {
+        let mut base = serde_json::from_str::<serde_json::Value>(BUILTIN_EN).ok()?;
+        let overlay = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+        if let (Some(base_obj), Some(over_obj)) = (base.as_object_mut(), overlay.as_object()) {
+            for (k, v) in over_obj {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(base).ok()
+    }
+
     pub fn load(lang_setting: &str, locales_dir: &Path) -> Self {
         let code = if lang_setting.trim().is_empty() || lang_setting.eq_ignore_ascii_case("auto") {
             Self::detect_system_lang()
@@ -159,17 +169,17 @@ impl Strings {
                 .to_ascii_lowercase()
         };
 
-        // 1. Try external override JSON in locales_dir/<code >.json
+        // 1. Try external override JSON in locales_dir/<code>.json (merged onto built-in en.json)
         let ext_path = locales_dir.join(format!("{code}.json"));
         if let Ok(raw) = fs::read_to_string(&ext_path) {
-            if let Ok(parsed) = serde_json::from_str::<Strings>(&raw) {
+            if let Some(parsed) = Self::from_json_with_en_fallback(&raw) {
                 return parsed;
             }
         }
 
         // 2. Built-in fallback
         match code.as_str() {
-            "it" => serde_json::from_str(BUILTIN_IT).unwrap_or_default(),
+            "it" => Self::from_json_with_en_fallback(BUILTIN_IT).unwrap_or_default(),
             _ => Self::default(),
         }
     }
