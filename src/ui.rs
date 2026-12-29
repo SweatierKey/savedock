@@ -726,6 +726,16 @@ fn create_window(cfg: &AppConfig) -> Result<(HWND, u32, u32, f32), String> {
     }
 }
 
+#[derive(Clone)]
+enum ConfirmModal {
+    Exit,
+    Restore {
+        target: SnapshotMeta,
+        history: Vec<SnapshotMeta>,
+        launch_after: bool,
+    },
+}
+
 struct UiApp {
     cfg: AppConfig,
     pal: ThemePalette,
@@ -744,8 +754,10 @@ struct UiApp {
     preview_mode: bool,
     just_authorized: bool,
     request_foreground: bool,
-    confirm_exit: bool,
-    confirm_exit_anim: f32,
+    active_modal: Option<ConfirmModal>,
+    render_modal_cache: Option<ConfirmModal>,
+    modal_anim: f32,
+    modal_rect: D2D_RECT_F,
     confirm_cancel_rect: D2D_RECT_F,
     confirm_yes_rect: D2D_RECT_F,
     buttons: Vec<DockButton>,
@@ -773,8 +785,10 @@ impl UiApp {
             preview_mode,
             just_authorized: false,
             request_foreground: false,
-            confirm_exit: false,
-            confirm_exit_anim: 0.0,
+            active_modal: None,
+            render_modal_cache: None,
+            modal_anim: 0.0,
+            modal_rect: rect(0.0, 0.0, 0.0, 0.0),
             confirm_cancel_rect: rect(0.0, 0.0, 0.0, 0.0),
             confirm_yes_rect: rect(0.0, 0.0, 0.0, 0.0),
             buttons: Vec::new(),
@@ -786,6 +800,45 @@ impl UiApp {
         self.screen_anim = 0.0;
     }
 
+    fn open_modal(&mut self, modal: ConfirmModal) {
+        self.render_modal_cache = Some(modal.clone());
+        self.active_modal = Some(modal);
+    }
+
+    fn execute_active_modal(&mut self) {
+        let Some(modal) = self.active_modal.take() else { return };
+        match modal {
+            ConfirmModal::Exit => {
+                self.closing_result = Some(LauncherResult::Exit);
+            }
+            ConfirmModal::Restore { target, history, launch_after } => {
+                if self.preview_mode {
+                    let t_str = format_local_time(target.created_utc, &self.i18n);
+                    let local_stats = match &self.screen {
+                        Screen::Timeline { local_stats, .. } => local_stats.clone(),
+                        _ => SaveStats {
+                            file_count: target.file_count,
+                            total_bytes: target.uncompressed_bytes,
+                            newest_mtime_utc: target.created_utc,
+                            blake3: target.blake3.clone(),
+                        },
+                    };
+                    self.set_screen(Screen::Ready {
+                        headline: Strings::fmt(&self.i18n.ready_restored, &[("time", &t_str)]),
+                        badge: self.i18n.badge_rollback.clone(),
+                        latest: target,
+                        history,
+                        local_stats,
+                        countdown: self.cfg.auto_launch_secs,
+                        countdown_paused: true,
+                    });
+                } else {
+                    self.start_restore_worker(target, history, true, launch_after);
+                }
+            }
+        }
+    }
+
     fn request_exit(&mut self) {
         if matches!(self.screen, Screen::UploadDone { .. }) {
             self.closing_result = Some(LauncherResult::Exit);
@@ -794,7 +847,7 @@ impl UiApp {
         if let Screen::Ready { countdown_paused, .. } = &mut self.screen {
             *countdown_paused = true;
         }
-        self.confirm_exit = true;
+        self.open_modal(ConfirmModal::Exit);
     }
 
     fn start_prelaunch_worker(&mut self) {
@@ -1181,35 +1234,35 @@ impl UiApp {
             }
             BtnAction::RestoreAndLaunch | BtnAction::RestoreOnly => {
                 let launch = act == BtnAction::RestoreAndLaunch;
-                if let Screen::Timeline { history, selected, active_blake3, local_stats, return_to, .. } = &self.screen {
+                let pending = if let Screen::Timeline { history, selected, active_blake3, local_stats, return_to, .. } = &self.screen {
                     if let Some(target) = history.get(*selected).cloned() {
-                        if launch
-                            && matches!(return_to, TimelineReturn::Ready { .. })
+                        let is_already_active = matches!(return_to, TimelineReturn::Ready { .. })
                             && !active_blake3.is_empty()
-                            && target.blake3 == *active_blake3
-                        {
-                            self.closing_result = Some(LauncherResult::LaunchTarget {
-                                prelaunch_blake3: local_stats.blake3.clone(),
-                                history: history.clone(),
-                                cloud_active: !self.preview_mode,
-                            });
-                            return;
-                        }
-                        if self.preview_mode {
-                            let t_str = format_local_time(target.created_utc, &self.i18n);
-                            self.set_screen(Screen::Ready {
-                                headline: Strings::fmt(&self.i18n.ready_restored, &[("time", &t_str)]),
-                                badge: self.i18n.badge_rollback.clone(),
-                                latest: target,
-                                history: history.clone(),
-                                local_stats: local_stats.clone(),
-                                countdown: self.cfg.auto_launch_secs,
-                                countdown_paused: true,
-                            });
+                            && target.blake3 == *active_blake3;
+                        if is_already_active {
+                            if launch {
+                                self.closing_result = Some(LauncherResult::LaunchTarget {
+                                    prelaunch_blake3: local_stats.blake3.clone(),
+                                    history: history.clone(),
+                                    cloud_active: !self.preview_mode,
+                                });
+                            }
+                            None
                         } else {
-                            self.start_restore_worker(target, history.clone(), true, launch);
+                            Some(ConfirmModal::Restore {
+                                target,
+                                history: history.clone(),
+                                launch_after: launch,
+                            })
                         }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(modal) = pending {
+                    self.open_modal(modal);
                 }
             }
             BtnAction::ConfirmConflictChoice => {
@@ -1257,13 +1310,10 @@ impl UiApp {
         if self.closing_result.is_some() {
             return;
         }
-        if self.confirm_exit {
+        if self.active_modal.is_some() {
             match action {
-                UiAction::Confirm => {
-                    self.confirm_exit = false;
-                    self.closing_result = Some(LauncherResult::Exit);
-                }
-                UiAction::Back => self.confirm_exit = false,
+                UiAction::Confirm => self.execute_active_modal(),
+                UiAction::Back => self.active_modal = None,
                 _ => {}
             }
             return;
@@ -1358,10 +1408,13 @@ impl UiApp {
     fn update(&mut self, dt: f32, is_foreground: bool) -> bool {
         self.time += dt;
         self.screen_anim = (self.screen_anim + dt * 4.5).min(1.0);
-        if self.confirm_exit {
-            self.confirm_exit_anim = (self.confirm_exit_anim + dt * 7.5).min(1.0);
+        if self.active_modal.is_some() {
+            self.modal_anim = (self.modal_anim + dt * 7.5).min(1.0);
         } else {
-            self.confirm_exit_anim = (self.confirm_exit_anim - dt * 8.5).max(0.0);
+            self.modal_anim = (self.modal_anim - dt * 8.5).max(0.0);
+            if self.modal_anim <= 0.005 {
+                self.render_modal_cache = None;
+            }
         }
 
         if self.closing_result.is_some() {
@@ -1378,7 +1431,7 @@ impl UiApp {
             }
             Screen::Ready { countdown, countdown_paused, local_stats, history, .. } => {
                 let hover_btn = self.buttons.iter().any(|b| hit(b.rect, self.mouse_x, self.mouse_y));
-                if !*countdown_paused && !hover_btn && is_foreground && !self.confirm_exit {
+                if !*countdown_paused && !hover_btn && is_foreground && self.active_modal.is_none() {
                     *countdown -= dt;
                     if *countdown <= 0.0 {
                         self.closing_result = Some(LauncherResult::LaunchTarget {
@@ -1715,9 +1768,9 @@ impl UiApp {
         // 4. Action Dock
         self.render_dock(gfx);
 
-        // 5. Exit Confirmation Modal
-        if self.confirm_exit_anim > 0.01 {
-            self.render_confirm_exit(gfx);
+        // 5. Confirmation Modal (Exit / Restore)
+        if self.modal_anim > 0.01 {
+            self.render_confirm_modal(gfx);
         }
 
         gfx.stroke_rr(rect(0.5, 0.5, WIN_W - 1.0, WIN_H - 1.0), 8.0, with_alpha(self.pal.accent_primary, 0.16), 1.0);
@@ -1864,7 +1917,7 @@ impl UiApp {
 
     fn render_hero_pills(&self, gfx: &GfxResources) {
         let close_r = rect(WIN_W - 48.0, 18.0, 30.0, 30.0);
-        let close_hov = hit(close_r, self.mouse_x, self.mouse_y) && !self.confirm_exit;
+        let close_hov = hit(close_r, self.mouse_x, self.mouse_y) && self.active_modal.is_none();
         gfx.fill_rr(
             close_r,
             15.0,
@@ -2124,23 +2177,30 @@ impl UiApp {
             }
             let rr = rect(inner.left + 2.0, y, inner.right - inner.left - 4.0, row_h);
             let is_sel = idx == selected;
-            let is_hov = hit(rr, self.mouse_x, self.mouse_y) && hit(inner, self.mouse_x, self.mouse_y);
+            let is_hov = self.active_modal.is_none() && hit(rr, self.mouse_x, self.mouse_y) && hit(inner, self.mouse_x, self.mouse_y);
             let is_active = !active_blake3.is_empty() && snap.blake3 == active_blake3;
 
             let bg = if is_sel {
                 with_alpha(self.pal.surface_hi, 0.98 * ease)
+            } else if is_active {
+                rgba(0x13, 0x2A, 0x26, 0.88 * ease)
             } else if is_hov {
                 with_alpha(self.pal.surface_hi, 0.72 * ease)
             } else {
                 with_alpha(self.pal.surface, 0.65 * ease)
             };
             gfx.fill_rr(rr, 10.0, bg);
-            gfx.stroke_rr(
-                rr,
-                10.0,
-                if is_sel { with_alpha(self.pal.accent_primary, 0.75 * ease) } else { rgba(0xFF, 0xFF, 0xFF, 0.06 * ease) },
-                if is_sel { 1.3 } else { 1.0 },
-            );
+            if is_active && is_sel {
+                gfx.fill_rr(rr, 10.0, with_alpha(COL_XBOX_A, 0.08 * ease));
+            }
+            let border_col = if is_sel {
+                with_alpha(self.pal.accent_primary, 0.80 * ease)
+            } else if is_active {
+                with_alpha(COL_XBOX_A, 0.58 * ease)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0.06 * ease)
+            };
+            gfx.stroke_rr(rr, 10.0, border_col, if is_sel || is_active { 1.35 } else { 1.0 });
 
             if is_sel {
                 let acc = gfx.linear_grad(rr.left, rr.top, rr.left, rr.bottom, &[
@@ -2153,13 +2213,35 @@ impl UiApp {
                         &acc,
                     );
                 }
+            } else if is_active {
+                gfx.fill_rr(
+                    rect(rr.left, rr.top + 6.0, 4.0, row_h - 12.0),
+                    2.0,
+                    with_alpha(COL_XBOX_A, 0.95 * ease),
+                );
+            }
+            if is_active && is_sel {
+                gfx.fill_rr(
+                    rect(rr.right - 4.0, rr.top + 6.0, 4.0, row_h - 12.0),
+                    2.0,
+                    with_alpha(COL_XBOX_A, 0.92 * ease),
+                );
             }
 
             gfx.draw_text(
                 &format!("#{:02}", idx + 1),
                 &gfx.fmt_mono,
                 rect(rr.left + 16.0, rr.top, 42.0, row_h),
-                with_alpha(if is_sel { self.pal.accent_secondary } else { COL_TEXT_MUTED }, ease),
+                with_alpha(
+                    if is_sel {
+                        self.pal.accent_secondary
+                    } else if is_active {
+                        COL_XBOX_A
+                    } else {
+                        COL_TEXT_MUTED
+                    },
+                    ease,
+                ),
             );
             gfx.draw_text(
                 &format_local_time(snap.created_utc, &self.i18n),
@@ -2170,17 +2252,31 @@ impl UiApp {
 
             let is_this_pc = snap.pc_name.eq_ignore_ascii_case(&self.cfg.device_name);
             let pc_col = if is_this_pc { self.pal.accent_success } else { self.pal.accent_primary };
-            let pc_w = (snap.pc_name.chars().count() as f32 * 7.5 + 22.0).clamp(74.0, 170.0);
-            let pc_r = rect(rr.left + 286.0, rr.top + 13.0, pc_w, 24.0);
+            let pc_w = (snap.pc_name.chars().count() as f32 * 7.5 + 22.0).clamp(74.0, 165.0);
+            let pc_r = rect(rr.left + 282.0, rr.top + 13.0, pc_w, 24.0);
             gfx.fill_rr(pc_r, 12.0, with_alpha(pc_col, 0.16 * ease));
             gfx.stroke_rr(pc_r, 12.0, with_alpha(pc_col, 0.45 * ease), 1.0);
             gfx.draw_text_center(&snap.pc_name, &gfx.fmt_section, pc_r, with_alpha(pc_col, ease));
 
             if is_active {
-                let ar = rect(pc_r.right + 10.0, rr.top + 13.0, 76.0, 24.0);
-                gfx.fill_rr(ar, 12.0, with_alpha(COL_XBOX_A, 0.16 * ease));
-                gfx.stroke_rr(ar, 12.0, with_alpha(COL_XBOX_A, 0.50 * ease), 1.0);
-                gfx.draw_text_center(&self.i18n.badge_active, &gfx.fmt_section, ar, with_alpha(COL_XBOX_A, ease));
+                let active_w = (self.i18n.badge_active.chars().count() as f32 * 7.6 + 34.0).clamp(92.0, 148.0);
+                let ar = rect(pc_r.right + 10.0, rr.top + 12.0, active_w, 26.0);
+                gfx.fill_rr(ar, 13.0, with_alpha(COL_XBOX_A, 0.24 * ease));
+                gfx.stroke_rr(ar, 13.0, with_alpha(COL_XBOX_A, 0.85 * ease), 1.25);
+                let dot_x = ar.left + 13.0;
+                let dot_y = (ar.top + ar.bottom) * 0.5;
+                let glow_b = gfx.brush(with_alpha(COL_XBOX_A, 0.32 * ease));
+                let dot_b = gfx.brush(with_alpha(COL_XBOX_A, ease));
+                unsafe {
+                    gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: dot_x, Y: dot_y }, radiusX: 6.5, radiusY: 6.5 }, &glow_b);
+                    gfx.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { X: dot_x, Y: dot_y }, radiusX: 3.5, radiusY: 3.5 }, &dot_b);
+                }
+                gfx.draw_text(
+                    &self.i18n.badge_active,
+                    &gfx.fmt_section,
+                    rect(ar.left + 23.0, ar.top, active_w - 28.0, 26.0),
+                    with_alpha(COL_XBOX_A, ease),
+                );
             }
 
             let hash_short = &snap.blake3[..8.min(snap.blake3.len())];
@@ -2234,7 +2330,7 @@ impl UiApp {
         let r_local = rect(36.0 + card_w + 20.0, card_y, card_w, card_h);
 
         let draw_side = |r: D2D_RECT_F, selected: bool, tag: &str, title: &str, time_s: String, origin: &str, files: usize, bytes: u64, hash: &str, accent: D2D1_COLOR_F| {
-            let hov = hit(r, self.mouse_x, self.mouse_y) && !self.confirm_exit;
+            let hov = hit(r, self.mouse_x, self.mouse_y) && self.active_modal.is_none();
             gfx.fill_rr(r, 14.0, if selected || hov { with_alpha(self.pal.surface_hi, 0.96 * ease) } else { with_alpha(self.pal.surface, 0.88 * ease) });
             gfx.stroke_rr(
                 r,
@@ -2409,45 +2505,96 @@ impl UiApp {
         gfx.draw_text(&sub, &gfx.fmt_body, rect(card.left + 108.0, card.top + 110.0, 780.0, 28.0), with_alpha(COL_TEXT_SUB, ease));
     }
 
-    fn render_confirm_exit(&mut self, gfx: &GfxResources) {
-        let e = 1.0 - (1.0 - self.confirm_exit_anim).powi(3);
+    fn render_confirm_modal(&mut self, gfx: &GfxResources) {
+        let Some(modal_kind) = self.active_modal.clone().or_else(|| self.render_modal_cache.clone()) else {
+            return;
+        };
+        let e = 1.0 - (1.0 - self.modal_anim).powi(3);
         let backdrop = gfx.brush(rgba(0x07, 0x04, 0x0F, 0.74 * e));
         unsafe { gfx.rt.FillRectangle(&rect(0.0, 0.0, WIN_W, WIN_H), &backdrop); }
 
-        let mw = 480.0;
-        let mh = 212.0;
+        let (mw, mh) = match modal_kind {
+            ConfirmModal::Exit => (480.0, 212.0),
+            ConfirmModal::Restore { .. } => (536.0, 286.0),
+        };
         let mx = (WIN_W - mw) * 0.5;
         let my = (WIN_H - mh) * 0.5 + (1.0 - e) * 16.0;
         let modal = rect(mx, my, mw, mh);
+        self.modal_rect = modal;
 
+        let accent_top = match modal_kind {
+            ConfirmModal::Exit => self.pal.accent_primary,
+            ConfirmModal::Restore { .. } => self.pal.accent_warning,
+        };
         let halo = gfx.radial_grad(mx + mw * 0.5, my + mh * 0.5, mw * 0.65, mh * 0.85, &[
-            (0.0, with_alpha(self.pal.accent_primary, 0.20 * e)),
+            (0.0, with_alpha(accent_top, 0.20 * e)),
             (1.0, rgba(0x00, 0x00, 0x00, 0.0)),
         ]);
         unsafe { gfx.rt.FillRectangle(&rect(mx - 60.0, my - 40.0, mw + 120.0, mh + 80.0), &halo); }
 
         gfx.fill_rr(modal, 18.0, with_alpha(self.pal.surface, 0.98 * e));
-        gfx.stroke_rr(modal, 18.0, with_alpha(self.pal.accent_primary, 0.65 * e), 1.3);
+        gfx.stroke_rr(modal, 18.0, with_alpha(accent_top, 0.65 * e), 1.3);
 
         let top_bar = gfx.linear_grad(mx + 24.0, my, mx + mw - 24.0, my, &[
-            (0.0, with_alpha(self.pal.accent_primary, 0.0)),
-            (0.35, with_alpha(self.pal.accent_primary, 0.9 * e)),
+            (0.0, with_alpha(accent_top, 0.0)),
+            (0.35, with_alpha(accent_top, 0.9 * e)),
             (0.65, with_alpha(self.pal.accent_secondary, 0.9 * e)),
             (1.0, with_alpha(self.pal.accent_secondary, 0.0)),
         ]);
         unsafe { gfx.rt.FillRectangle(&rect(mx + 24.0, my, mw - 48.0, 2.0), &top_bar); }
 
-        gfx.draw_warning_icon(mx + 44.0, my + 48.0, 1.15, with_alpha(self.pal.accent_secondary, e));
-        gfx.draw_text(&self.i18n.modal_exit_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 100.0, 34.0), with_alpha(COL_TEXT, e));
+        let yes_label: String = match &modal_kind {
+            ConfirmModal::Exit => {
+                gfx.draw_warning_icon(mx + 44.0, my + 48.0, 1.15, with_alpha(self.pal.accent_secondary, e));
+                gfx.draw_text(&self.i18n.modal_exit_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 100.0, 34.0), with_alpha(COL_TEXT, e));
 
-        let sub = match &self.screen {
-            Screen::Busy { is_upload: true, .. } | Screen::Error { is_post_upload: true, .. } => {
-                self.i18n.modal_exit_upload.clone()
+                let sub = match &self.screen {
+                    Screen::Busy { is_upload: true, .. } | Screen::Error { is_post_upload: true, .. } => {
+                        self.i18n.modal_exit_upload.clone()
+                    }
+                    Screen::Busy { .. } => self.i18n.modal_exit_busy.clone(),
+                    _ => Strings::fmt(&self.i18n.modal_exit_default, &[("title", &self.cfg.title)]),
+                };
+                gfx.draw_text(&sub, &gfx.fmt_subtitle, rect(mx + 30.0, my + 80.0, mw - 60.0, 48.0), with_alpha(COL_TEXT_SUB, e));
+                self.i18n.modal_exit_yes.clone()
             }
-            Screen::Busy { .. } => self.i18n.modal_exit_busy.clone(),
-            _ => Strings::fmt(&self.i18n.modal_exit_default, &[("title", &self.cfg.title)]),
+            ConfirmModal::Restore { target, launch_after, .. } => {
+                gfx.draw_shield(mx + 44.0, my + 47.0, 1.15, with_alpha(self.pal.accent_warning, e));
+                gfx.draw_text(&self.i18n.modal_restore_title, &gfx.fmt_title, rect(mx + 76.0, my + 30.0, mw - 104.0, 34.0), with_alpha(COL_TEXT, e));
+
+                let info_r = rect(mx + 30.0, my + 78.0, mw - 60.0, 66.0);
+                gfx.fill_rr(info_r, 12.0, with_alpha(self.pal.bg, 0.86 * e));
+                gfx.stroke_rr(info_r, 12.0, rgba(0xFF, 0xFF, 0xFF, 0.12 * e), 1.0);
+
+                let time_s = format_local_time(target.created_utc, &self.i18n);
+                gfx.draw_text(&time_s, &gfx.fmt_btn, rect(info_r.left + 16.0, info_r.top + 10.0, 260.0, 24.0), with_alpha(COL_TEXT, e));
+
+                let is_this_pc = target.pc_name.eq_ignore_ascii_case(&self.cfg.device_name);
+                let pc_col = if is_this_pc { self.pal.accent_success } else { self.pal.accent_primary };
+                let pc_w = (target.pc_name.chars().count() as f32 * 7.5 + 22.0).clamp(74.0, 165.0);
+                let pc_r = rect(info_r.right - pc_w - 14.0, info_r.top + 10.0, pc_w, 22.0);
+                gfx.fill_rr(pc_r, 11.0, with_alpha(pc_col, 0.18 * e));
+                gfx.stroke_rr(pc_r, 11.0, with_alpha(pc_col, 0.50 * e), 1.0);
+                gfx.draw_text_center(&target.pc_name, &gfx.fmt_section, pc_r, with_alpha(pc_col, e));
+
+                let hash_short = &target.blake3[..8.min(target.blake3.len())];
+                let detail = format!(
+                    "{} {}  ·  {}  ·  #{hash_short}",
+                    target.file_count,
+                    self.i18n.files_word,
+                    format_bytes(target.compressed_bytes.max(target.uncompressed_bytes))
+                );
+                gfx.draw_text(&detail, &gfx.fmt_mono, rect(info_r.left + 16.0, info_r.top + 38.0, info_r.right - info_r.left - 32.0, 20.0), with_alpha(COL_TEXT_SUB, e));
+
+                gfx.draw_text(&self.i18n.modal_restore_note, &gfx.fmt_subtitle, rect(mx + 30.0, my + 156.0, mw - 60.0, 44.0), with_alpha(COL_TEXT_SUB, e));
+
+                if *launch_after {
+                    self.i18n.modal_restore_yes_launch.clone()
+                } else {
+                    self.i18n.modal_restore_yes_only.clone()
+                }
+            }
         };
-        gfx.draw_text(&sub, &gfx.fmt_subtitle, rect(mx + 30.0, my + 80.0, mw - 60.0, 48.0), with_alpha(COL_TEXT_SUB, e));
 
         let btn_h = 44.0;
         let btn_y = my + mh - btn_h - 22.0;
@@ -2496,7 +2643,7 @@ impl UiApp {
         };
 
         draw_modal_btn(r_cancel, false, "B", COL_XBOX_B, "ESC", &self.i18n.btn_cancel);
-        draw_modal_btn(r_yes, true, "A", COL_XBOX_A, "ENTER", &self.i18n.modal_exit_yes);
+        draw_modal_btn(r_yes, true, "A", COL_XBOX_A, "ENTER", &yes_label);
     }
 
     fn render_dock(&self, gfx: &GfxResources) {
@@ -2532,7 +2679,7 @@ impl UiApp {
         }
 
         for b in &self.buttons {
-            let hov = hit(b.rect, self.mouse_x, self.mouse_y) && !self.confirm_exit;
+            let hov = hit(b.rect, self.mouse_x, self.mouse_y) && self.active_modal.is_none();
             match b.style {
                 BtnStyle::Primary => {
                     let g = gfx.linear_grad(b.rect.left, b.rect.top, b.rect.right, b.rect.bottom, &[
@@ -2647,7 +2794,7 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                         app.mouse_y = y;
                         app.input_mode = InputMode::KeyboardMouse;
                     }
-                    let over_interactive = if app.confirm_exit {
+                    let over_interactive = if app.active_modal.is_some() {
                         hit(app.confirm_cancel_rect, x, y) || hit(app.confirm_yes_rect, x, y)
                     } else {
                         hit(rect(WIN_W - 48.0, 18.0, 30.0, 30.0), x, y)
@@ -2666,14 +2813,11 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                     app.mouse_y = y;
                     app.input_mode = InputMode::KeyboardMouse;
 
-                    if app.confirm_exit {
+                    if app.active_modal.is_some() {
                         if hit(app.confirm_yes_rect, x, y) {
-                            app.confirm_exit = false;
-                            app.closing_result = Some(LauncherResult::Exit);
-                        } else if hit(app.confirm_cancel_rect, x, y)
-                            || !hit(rect((WIN_W - 480.0) * 0.5, (WIN_H - 212.0) * 0.5, 480.0, 212.0), x, y)
-                        {
-                            app.confirm_exit = false;
+                            app.execute_active_modal();
+                        } else if hit(app.confirm_cancel_rect, x, y) || !hit(app.modal_rect, x, y) {
+                            app.active_modal = None;
                         }
                         continue;
                     }
@@ -2709,7 +2853,7 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                     }
                 }
                 WinEvent::MouseDblClick(x, y) => {
-                    if app.confirm_exit {
+                    if app.active_modal.is_some() {
                         continue;
                     }
                     if let Screen::Timeline { history, selected, scroll_y, .. } = &mut app.screen {
@@ -2733,6 +2877,9 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
                     }
                 }
                 WinEvent::MouseWheel(delta) => {
+                    if app.active_modal.is_some() {
+                        continue;
+                    }
                     if let Screen::Timeline { history, scroll_target, .. } = &mut app.screen {
                         let max_scroll = ((history.len() as f32) * 56.0 - 222.0).max(0.0);
                         let step = -(delta as f32 / 120.0) * 56.0;
@@ -2779,7 +2926,7 @@ fn run_window_loop(mut app: UiApp, post_history: &[SnapshotMeta]) -> Result<Laun
         }
 
         let sleep_ms = match app.screen {
-            Screen::Setup { .. } | Screen::Error { .. } if app.screen_anim >= 1.0 && app.window_alpha >= 0.99 && !app.confirm_exit => 32,
+            Screen::Setup { .. } | Screen::Error { .. } if app.screen_anim >= 1.0 && app.window_alpha >= 0.99 && app.active_modal.is_none() => 32,
             _ => 14,
         };
         std::thread::sleep(Duration::from_millis(sleep_ms));
